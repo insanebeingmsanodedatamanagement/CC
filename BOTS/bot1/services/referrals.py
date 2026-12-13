@@ -5,7 +5,7 @@ import asyncio
 import os
 from datetime import timedelta
 
-from bot1.config import INSTAGRAM_LINK, _escape_md, bot, logger, now_local, safe_format_date, safe_parse_dt
+from bot1.config import EFFECT_CONFETTI, EFFECT_FIRE, INSTAGRAM_LINK, _escape_md, bot, logger, now_local, safe_format_date, safe_parse_dt, safe_send_with_effect
 from bot1.database import col_msa_credits, col_referrals, col_rewards, col_user_verification, db
 from bot1.middlewares.terminal_log import log_to_terminal
 from bot1.services.credits import _award_msa_credits, _check_leaderboard_shifts, get_economy_settings
@@ -198,7 +198,8 @@ async def deliver_referral_reward(referrer_id: int, referred_name: str, referred
         # 1. Award Referrer
         ref_balance = _award_msa_credits(referrer_id, ref_pts, f"Referral confirmed \u2014 {referred_name}")
         try:
-            await bot.send_message(
+            await safe_send_with_effect(
+                bot,
                 referrer_id,
                 f"⚡ *{_escape_md(referrer_name)}, your referral just unlocked!*\n\n"
                 f"*{_escape_md(referred_name)}* joined the MSA Vault through your link.\n"
@@ -206,6 +207,7 @@ async def deliver_referral_reward(referrer_id: int, referred_name: str, referred
                 f"🛍️ *+{ref_pts} MSA Credits* added to your balance\\!\n"
                 f"💳 New balance: `{ref_balance} MSA Credits`\n\n"
                 f"_Tap 🛍️ REWARD STORE in the menu to see your balance and the Vault Shop\\._",
+                effect_id=EFFECT_FIRE,
                 parse_mode=ParseMode.MARKDOWN
             )
         except Exception: pass
@@ -213,7 +215,8 @@ async def deliver_referral_reward(referrer_id: int, referred_name: str, referred
         # 2. Award Referred User
         new_balance = _award_msa_credits(referred_id, bonus_pts, f"Joined via referral \u2014 {referrer_name}")
         try:
-            await bot.send_message(
+            await safe_send_with_effect(
+                bot,
                 referred_id,
                 f"🎁 *BONUS UNLOCKED*\n\n"
                 f"Because you joined the Vault using *{_escape_md(referrer_name)}*'s invite link, you've received a starter bonus:\n\n"
@@ -221,6 +224,7 @@ async def deliver_referral_reward(referrer_id: int, referred_name: str, referred
                 f"💳 Current balance: `{new_balance} MSA Credits`\n\n"
                 "You can use these credits in the Vault Shop to unlock exclusive tools. "
                 "Earn more by inviting others or claiming IG Bounties.",
+                effect_id=EFFECT_CONFETTI,
                 parse_mode=ParseMode.MARKDOWN
             )
         except Exception: pass

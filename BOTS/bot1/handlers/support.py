@@ -14,7 +14,7 @@ import asyncio
 from datetime import timedelta
 from aiogram import types
 
-from bot1.config import ANIM_FAST, ANIM_MEDIUM, ANIM_SLOW, OWNER_ID, REVIEW_LOG_CHANNEL, _escape_md, bot, logger, now_local, safe_format_date
+from bot1.config import ANIM_FAST, ANIM_MEDIUM, ANIM_SLOW, EFFECT_THUMBS_UP, OWNER_ID, REVIEW_LOG_CHANNEL, _escape_md, bot, logger, now_local, safe_answer_with_effect, safe_format_date
 from bot1.database import col_support_tickets
 from bot1.keyboards import get_banned_user_keyboard, get_resolution_keyboard, get_support_menu, get_user_menu, get_verification_keyboard
 from bot1.services.anti_spam import _check_freeze, anti_spam, rate_limit, safe_delete_message
@@ -1097,15 +1097,6 @@ async def process_ticket_submission(message: types.Message, state: FSMContext):
     # Clear state
     await state.clear()
     
-    # 🎬 SUCCESS CONFIRMATION ANIMATION
-    success_msg = await message.answer("✨")
-    await asyncio.sleep(ANIM_FAST)
-    await success_msg.edit_text("✨ ✅")
-    await asyncio.sleep(ANIM_FAST)
-    await success_msg.edit_text("✨ ✅ ✨")
-    await asyncio.sleep(ANIM_FAST)
-    await safe_delete_message(success_msg)
-    
     # Build media attachment line for confirmation
     media_lines = ""
     if has_photo:
@@ -1113,8 +1104,9 @@ async def process_ticket_submission(message: types.Message, state: FSMContext):
     if has_video:
         media_lines += "   🎥  Attachment:   Video included\n"
 
-    # Premium success confirmation to user
-    await message.answer(
+    # Instant premium success confirmation with native Telegram 👍 effect
+    await safe_answer_with_effect(
+        message,
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         f"✅  **TICKET RECEIVED**\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
@@ -1140,7 +1132,8 @@ async def process_ticket_submission(message: types.Message, state: FSMContext):
         f"   _We are committed to resolving your issue promptly._\n\n"
         "`Returning to support menu...`",
         reply_markup=get_support_menu(),
-        parse_mode=ParseMode.MARKDOWN
+        parse_mode=ParseMode.MARKDOWN,
+        effect_id=EFFECT_THUMBS_UP
     )
 
     logger.info(f"User {user_id} ticket confirmed")

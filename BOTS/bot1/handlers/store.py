@@ -11,7 +11,7 @@ from aiogram import Router
 import asyncio
 from aiogram import types
 
-from bot1.config import logger, now_local, safe_format_date
+from bot1.config import EFFECT_CONFETTI, logger, now_local, safe_answer_with_effect, safe_format_date
 from bot1.database import col_msa_credits, col_store_items, col_suspended_features
 from bot1.handlers.dashboard import dashboard
 from bot1.handlers.menu import guide, main_tutorial_handler, rules_regulations
@@ -537,15 +537,6 @@ async def handle_store_confirm(message: types.Message, state: FSMContext):
         await message.answer("Returning to store...", reply_markup=_build_store_items_keyboard(items, purchased_ids))
         return
 
-    # 🎬 Fast purchase confirmation
-    anim = await message.answer("💳 Processing your reward...")
-    await asyncio.sleep(0.12)
-    await anim.edit_text(f"📦 Unlocking: {item_name}...")
-    await asyncio.sleep(0.15)
-    await anim.edit_text("✅ Unlocked!")
-    await asyncio.sleep(0.12)
-    await safe_delete_message(anim)
-
     reward      = item.get("reward_text", "")
     new_balance = max(0, balance - cost)
 
@@ -553,14 +544,16 @@ async def handle_store_confirm(message: types.Message, state: FSMContext):
 
     asyncio.create_task(_check_leaderboard_shifts(), name=f"lb_shift_shop_{uid}")
 
-    # Deliver reward
-    await message.answer(
+    # Deliver reward with instant native Telegram Confetti effect
+    await safe_answer_with_effect(
+        message,
         f"🎁 <b>Purchase Confirmed: {html.escape(str(item_name))}</b>\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"💳 <b>Remaining Balance:</b> <code>{new_balance} MSA Credits</code>\n\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"🏆 <b>Your Reward:</b>\n"
         f"{reward if reward else '<i>Your reward will be delivered by the team shortly.</i>'}",
+        effect_id=EFFECT_CONFETTI,
         parse_mode="HTML",
         reply_markup=ReplyKeyboardMarkup(keyboard=[
             [KeyboardButton(text="🏛️ MY VAULT")],

@@ -8,7 +8,7 @@ from aiogram import Router
 import asyncio
 from aiogram import types
 
-from bot1.config import CHANNEL_ID, DISABLE_CROSS_BOT_ALERTS, REVIEWS_CHANNEL, _escape_md, bot, logger, now_local, safe_format_date, safe_parse_dt
+from bot1.config import CHANNEL_ID, DISABLE_CROSS_BOT_ALERTS, EFFECT_HEARTS, EFFECT_THUMBS_UP, REVIEWS_CHANNEL, _escape_md, bot, logger, now_local, safe_answer_with_effect, safe_format_date, safe_parse_dt
 from bot1.database import col_reviews, col_suspended_features, col_user_verification
 from bot1.keyboards import get_user_menu, get_verification_keyboard
 from bot1.middlewares.terminal_log import log_to_terminal
@@ -325,19 +325,14 @@ async def handle_review_text(message: types.Message, state: FSMContext):
         upsert=True
     )
 
-    # 🎬 FAST REVIEW SUBMIT
+    # Instant confirmation to user with native Telegram effect (❤️ for 4-5★, 👍 for 1-3★)
     star_str = _STAR_EMOJIS[stars]
-    anim = await message.answer("📝 Saving your review...")
-    await asyncio.sleep(0.12)
-    await anim.edit_text("✅ Review saved!")
-    await asyncio.sleep(0.12)
-    await safe_delete_message(anim)
-
-    # Confirmation to user
-    await message.answer(
+    await safe_answer_with_effect(
+        message,
         f"✅ *Review submitted. Thank you, {_escape_md(name)}!*\n\n"
         f"Your rating: {star_str} *({stars}/5)*\n\n"
         "_Your feedback helps improve the MSA NODE Agent V2 for the entire community._",
+        effect_id=EFFECT_HEARTS if stars >= 4 else EFFECT_THUMBS_UP,
         reply_markup=get_user_menu(user_id),
         parse_mode=ParseMode.MARKDOWN
     )

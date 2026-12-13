@@ -1,7 +1,7 @@
 """Bot 1 module: `bot1.services.credits`."""
 from aiogram.enums import ParseMode
 
-from bot1.config import _escape_md, bot, logger, now_local
+from bot1.config import EFFECT_FIRE, _escape_md, bot, logger, now_local, safe_send_with_effect
 from bot1.database import col_milestones, col_msa_credits, col_user_verification, db
 
 _CREDITS_LEDGER_MAX = 500  # Bounded ledger slice per user document to prevent unbounded BSON growth
@@ -181,9 +181,11 @@ async def _check_milestone_rewards(referrer_id: int, confirmed_count: int) -> No
                 if reward_txt:
                     msg_lines.append(f"\n🎁 *Your Exclusive Reward:*\n{reward_txt}\n")
                 msg_lines.append("\n_Keep building. The next level is yours._")
-                await bot.send_message(
+                await safe_send_with_effect(
+                    bot,
                     referrer_id,
                     "".join(msg_lines),
+                    effect_id=EFFECT_FIRE,
                     parse_mode=ParseMode.MARKDOWN
                 )
                 logger.info(f"[MILESTONE] Fired '{name}' for user {referrer_id}")

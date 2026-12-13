@@ -9,7 +9,7 @@ import asyncio
 import os
 import traceback
 
-from bot1.config import IS_TEST_ENV, OWNER_ID, _escape_md, bot, dp, logger, now_local, user_last_command
+from bot1.config import EFFECT_CONFETTI, IS_TEST_ENV, OWNER_ID, _escape_md, bot, dp, logger, now_local, safe_send_with_effect, user_last_command
 import bot1.config as _b1_cfg
 from bot1.database import col_bot1_settings, col_user_verification
 from bot1.handlers.start import cmd_start
@@ -215,7 +215,7 @@ async def handle_vault_join(event: ChatMemberUpdated):
                     f"The first person you bring in earns you credits instantly.\n\n"
                     f"*The agent is online. The system is yours. Let's build.* ⚡"
                 )
-            await bot.send_message(user_id, msg_success, parse_mode=ParseMode.MARKDOWN)
+            await safe_send_with_effect(bot, user_id, msg_success, effect_id=EFFECT_CONFETTI, parse_mode=ParseMode.MARKDOWN)
             
             # Send menu keyboard immediately
             await bot.send_message(

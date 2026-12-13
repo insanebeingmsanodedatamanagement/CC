@@ -398,3 +398,38 @@ health_stats: dict[str, Any] = {
     "db_reconnects": 0,
     "reports_sent": 0,
 }
+
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# ✨ VERIFIED NATIVE TELEGRAM MESSAGE EFFECTS (Zero-lag, crash-safe)
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+EFFECT_CONFETTI  = "5046509860389126442"  # 🎉 Vault join, Store purchase, Starter bonus
+EFFECT_FIRE      = "5104841245755180586"  # 🔥 Referral credits earned, Milestone unlocked
+EFFECT_HEARTS    = "5159385139981059251"  # ❤️ 4-5 star review thank-you
+EFFECT_THUMBS_UP = "5107584321108051014"  # 👍 Ticket submitted, 1-3 star feedback
+
+
+async def safe_send_with_effect(bot_obj, chat_id, text: str, *, effect_id: Optional[str] = None, **kwargs):
+    """Send a Telegram message with a native full-screen effect, falling back cleanly if rejected."""
+    if effect_id:
+        try:
+            return await bot_obj.send_message(chat_id, text, message_effect_id=effect_id, **kwargs)
+        except Exception as e:
+            if "EFFECT_ID_INVALID" in str(e) or "effect" in str(e).lower():
+                logger.warning(f"Native effect {effect_id} rejected by Telegram ({e}); retrying cleanly without effect.")
+            else:
+                raise
+    return await bot_obj.send_message(chat_id, text, **kwargs)
+
+
+async def safe_answer_with_effect(message, text: str, *, effect_id: Optional[str] = None, **kwargs):
+    """Answer a Telegram message with a native full-screen effect, falling back cleanly if rejected."""
+    if effect_id:
+        try:
+            return await message.answer(text, message_effect_id=effect_id, **kwargs)
+        except Exception as e:
+            if "EFFECT_ID_INVALID" in str(e) or "effect" in str(e).lower():
+                logger.warning(f"Native effect {effect_id} rejected by Telegram ({e}); retrying cleanly without effect.")
+            else:
+                raise
+    return await message.answer(text, **kwargs)
