@@ -1,93 +1,41 @@
+# ============================================================
+# MSA NODE ECOSYSTEM (Bots 1–4, Backup Engine & Web Services)
+# Tested on Python 3.12+
+# ============================================================
 
-# ==========================================
-# Install: pip install -r requirements.txt
-# Python:  3.10+
-# ==========================================
-
-# --- Core Bot Framework ---
+# Core Telegram & Async HTTP
 aiogram==3.23.0
+aiohttp==3.13.2
+aiofiles==25.1.0
 magic-filter==1.0.12
 
-# --- Database ---
+# MongoDB & TLS Security
 pymongo==4.15.5
 dnspython==2.8.0
+certifi==2025.11.12
 
-# --- Web / Async HTTP ---
-aiohttp==3.13.2
-aiosignal==1.4.0
-aiohappyeyeballs==2.6.1
-frozenlist==1.8.0
-multidict==6.7.0
-propcache==0.4.1
-yarl==1.22.0
-
-# --- Async Utilities ---
-aiofiles==25.1.0
-
-# --- Environment Variables ---
-python-dotenv>=1.0.0
-
-# --- Timezone ---
-pytz==2025.2
+# Configuration, Scheduling & Timezones
+python-dotenv==1.2.1
+APScheduler==3.11.1
 tzdata==2025.2
-tzlocal==5.3.1
-
-# --- System Monitoring (Bot 9 auto-healer) ---
+pytz==2025.2
+python-dateutil==2.9.0.post0
 psutil==7.1.3
 
-# --- PDF Generation (Bot 4) ---
-reportlab==4.4.6
-pillow==12.0.0
-
-# --- Google Drive / Sheets (Bot 4) ---
+# Google Drive Cloud Backup & Bot 4 Asset Sync
 google-api-python-client==2.187.0
 google-auth==2.41.1
-google-auth-oauthlib>=1.2.0
 google-auth-httplib2==0.3.0
-httplib2==0.31.0
-uritemplate==4.2.0
-googleapis-common-protos==1.72.0
-google-api-core==2.28.1
-oauth2client==4.1.3
+google-auth-oauthlib==1.2.4
 
-# --- gRPC (Google API dependency) ---
-grpcio==1.76.0
-grpcio-status==1.71.2
-proto-plus==1.26.1
-protobuf==5.29.5
-
-# --- Data / Validation ---
-pydantic==2.12.5
-pydantic_core==2.41.5
-annotated-types==0.7.0
-typing_extensions==4.15.0
-typing-inspection==0.4.2
-
-# --- HTTP / Networking ---
+# Web Redirect Server & Analytics Dashboard (`landing_page.py`, `dashboard_api.py`)
+fastapi==0.136.3
+uvicorn==0.49.0
+httpx==0.28.1
 requests==2.32.5
-urllib3>=2.0.0
-certifi==2025.11.12
-charset-normalizer==3.4.4
-idna==3.11
-oauthlib==3.3.1
-requests-oauthlib==2.0.0
 
-# --- Scheduling ---
-APScheduler==3.11.1
-
-# --- Misc ---
-attrs==25.4.0
-cachetools==6.2.3
-colorama==0.4.6
-python-dateutil==2.9.0.post0
-six==1.17.0
-pyasn1==0.6.1
-pyasn1_modules==0.4.2
-rsa==4.9.1
-greenlet==3.3.0
-tqdm==4.67.1
-pyparsing==3.2.5
-
-fastapi
-uvicorn
-httpx
+# PDF / Media Processing (Bots 3 & 4)
+pillow==12.0.0
+pypdf==6.7.4
+PyMuPDF==1.27.1
+reportlab==4.4.6

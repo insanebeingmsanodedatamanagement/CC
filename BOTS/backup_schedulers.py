@@ -120,20 +120,23 @@ def _ensure_ttl_index(col):
 
 
 def _backup_mongo_client(uri: str, **kwargs):
-    """Create a MongoClient for the backup cluster using the certifi CA bundle."""
+    """Create a MongoClient using verified certifi TLS for Atlas and plain TCP for local Docker."""
     opts = {
         "serverSelectionTimeoutMS": 10000,
-        "tlsCAFile": certifi.where(),
     }
+    u = (uri or "").lower()
+    if "://127.0.0.1" not in u and "://localhost" not in u:
+        opts["tlsCAFile"] = certifi.where()
     opts.update(kwargs)
     return MongoClient(uri, **opts)
 
 
 def _get_gdrive_service():
     """Build and return an authenticated Google Drive service object.
-    Will auto-refresh the token if it is expired but the refresh_token is valid.
-    Raises RuntimeError if token.json is missing or cannot be refreshed.
+    Supports both GDRIVE_TOKEN_JSON env var (for Render) and local token.json.
     """
+    if os.getenv("DISABLE_GDRIVE_IN_TEST", "false").strip().lower() in ("1", "true", "yes"):
+        raise RuntimeError("Google Drive is disabled in test mode (DISABLE_GDRIVE_IN_TEST=true)")
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
     from googleapiclient.discovery import build
@@ -143,17 +146,21 @@ def _get_gdrive_service():
     SCOPES = ["https://www.googleapis.com/auth/drive"]
     creds = None
 
-    if os.path.exists(token_path):
+    gdrive_env_json = os.getenv("GDRIVE_TOKEN_JSON", "").strip()
+    if gdrive_env_json:
+        creds = Credentials.from_authorized_user_info(json.loads(gdrive_env_json), SCOPES)
+    elif os.path.exists(token_path):
         creds = Credentials.from_authorized_user_file(token_path, SCOPES)
 
     if not creds or not creds.valid:
         if creds and creds.expired and creds.refresh_token:
             creds.refresh(Request())
-            with open(token_path, "w") as fh:
-                fh.write(creds.to_json())
+            if not gdrive_env_json:
+                with open(token_path, "w", encoding="utf-8") as fh:
+                    fh.write(creds.to_json())
         else:
             raise RuntimeError(
-                "Google Drive token.json missing or invalid. "
+                "Google Drive token.json (or GDRIVE_TOKEN_JSON) missing or invalid. "
                 "Re-run the OAuth flow locally to generate a fresh token.json."
             )
 
