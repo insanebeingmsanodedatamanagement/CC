@@ -1284,56 +1284,7 @@ It's 100% free, instant, and permanent.
     
     # NOTE: Pending deep-link payloads are delivered by handle_vault_join when the user joins the
     # vault channel. We do NOT re-deliver here to avoid duplicates.
-    # ── 🎬 STARTER TUTORIAL — Only on plain empty /start (no referral payload) ──
-    # Looks up the universal tutorial link stored via bot3 TUTORIAL manager.
-    # Delivered as a premium framed message with an inline watch button.
-    # If no link stored yet → professional "coming soon" message instead.
-    if not payload:
-        try:
-            pk_tut = db["bot3_tutorials"].find_one({"type": "PK"})
-            await asyncio.sleep(ANIM_FAST)
-            if pk_tut and pk_tut.get("link"):
-                pk_link = pk_tut["link"]
-                kb_pk = InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text="▶️ WATCH MSA NODE AGENT V2 TUTORIAL", url=pk_link)]
-                ])
-                await message.answer(
-                    "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                    "🎬 **YOUR EXCLUSIVE TUTORIAL IS HERE**\n"
-                    "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                    "🛍️ **You're now inside the vault.** This is where it starts.\n\n"
-                    "Most people get access and don't know where to begin.\n"
-                    "This tutorial removes that confusion — entirely.\n\n"
-                    "In one watch, you'll know:\n"
-                    "  ✅ Exactly how MSA NODE works\n"
-                    "  ✅ How to unlock content with your codes\n"
-                    "  ✅ How to get the most from your elite membership\n\n"
-                    "⚡ **Don't skip this. It changes everything.**\n\n"
-                    "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                    "_Your guide is one tap away ⬇️_",
-                    reply_markup=kb_pk,
-                    parse_mode=ParseMode.MARKDOWN
-                )
-            else:
-                await message.answer(
-                    "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                    "🎬 **MSA NODE AGENT V2 TUTORIAL IS COMING**\n"
-                    "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                    "🛠️ **We're putting the final touches on it.**\n\n"
-                    "Your exclusive video guide is being prepared — built specifically "
-                    "to walk you through every part of MSA NODE AGENT V2 from day one.\n\n"
-                    "While you wait, everything is already unlocked for you:\n"
-                    "  📊 Check your **Dashboard** for your MSA+ ID\n"
-                    "  🔍 Use **Search Code** to unlock content\n"
-                    "  🛍️ Open **Reward Store** to spend your credits\n"
-                    "  🏆 Check **Leaderboards** to track top earners\n"
-                    "  📖 Open **Agent Guide** for the full manual\n\n"
-                    "━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-                    "🔔 _Agent tutorial drops very soon. Stay ready._ 🚀",
-                    parse_mode=ParseMode.MARKDOWN
-                )
-        except Exception as _pk_err:
-            logger.warning(f"PK tutorial delivery failed for {user_id}: {_pk_err}")
+    # Tutorial is served on-demand via the "📺 WATCH TUTORIAL" menu button only.
 
     # Check for deep link payload (Legacy check or fallback)
     if payload == "80919449_YTCODE":
