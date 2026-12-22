@@ -4,9 +4,14 @@ from datetime import timedelta
 from datetime import timezone
 from pymongo import ASCENDING, MongoClient
 import asyncio
+import html
 import certifi
 import json
 import os
+import zlib
+
+import bson
+from bson.binary import Binary
 
 from bot2.config import DISABLE_GDRIVE_IN_TEST, MONGO_URI, _GDRIVE_FOLDER_NAMES
 from bot2.database import col_backup_history
@@ -115,7 +120,6 @@ _BOT_COLLECTIONS = {
         "bot3_banned_users",
         "bot3_logs",
         "bot3_user_activity",
-        "bot3_backups",
     ],
 }
 
@@ -299,7 +303,11 @@ def _export_bot_collections(prod_db, bot_name: str) -> dict:
     # Also try any extra collections that match the prefix but aren't hardcoded
     all_db_cols = prod_db.list_collection_names()
     prefix = f"{bot_name}_"
-    extra = [c for c in all_db_cols if c.startswith(prefix) and c not in cols]
+    # Never auto-include backup stores or ephemeral FSM state: a snapshot containing
+    # previous snapshots grows every day until it breaks the 16 MB document limit.
+    _skip_suffixes = ("_backups", "_restore_data", "_fsm_states")
+    extra = [c for c in all_db_cols
+             if c.startswith(prefix) and c not in cols and not c.endswith(_skip_suffixes)]
     all_cols = list(cols) + extra
 
     for col_name in all_cols:
@@ -312,6 +320,44 @@ def _export_bot_collections(prod_db, bot_name: str) -> dict:
         except Exception as e:
             result[col_name] = {"count": 0, "error": str(e)}
     return result
+
+
+# MongoDB rejects documents over 16 MB. Snapshots stay in the plain `data` field while
+# small (fully backward compatible) and switch to zlib-compressed JSON above this size.
+_SNAPSHOT_PLAIN_MAX_BYTES = 14 * 1024 * 1024
+_SNAPSHOT_COMPRESSED_MAX_BYTES = 15 * 1024 * 1024  # stay under MongoDB's 16 MB document cap
+
+
+def _pack_snapshot(collections: dict) -> dict:
+    """Return the snapshot payload fields: plain `data`, or compressed `data_gz` when large."""
+    try:
+        if len(bson.encode({"data": collections})) <= _SNAPSHOT_PLAIN_MAX_BYTES:
+            return {"data": collections, "data_format": "plain"}
+    except Exception:
+        pass  # un-encodable / oversized → compress
+    raw = json.dumps(collections, default=str, ensure_ascii=False).encode("utf-8")
+    packed = zlib.compress(raw, 9)
+    if len(packed) > _SNAPSHOT_COMPRESSED_MAX_BYTES:
+        raise ValueError(
+            f"Snapshot too large even compressed ({len(packed) / 1_048_576:.1f} MB > 15 MB) — "
+            "split backups per collection before data grows further"
+        )
+    logger.info(f"[BACKUP] Snapshot compressed: {len(raw) / 1_048_576:.1f} MB → {len(packed) / 1_048_576:.1f} MB")
+    return {"data_gz": Binary(packed), "data_format": "json+zlib"}
+
+
+def _unpack_snapshot(record: dict) -> dict:
+    """Read collections from a snapshot record in either storage format."""
+    if not record:
+        return {}
+    if record.get("data_gz") is not None:
+        try:
+            return json.loads(zlib.decompress(bytes(record["data_gz"])).decode("utf-8"))
+        except Exception as e:
+            logger.error(f"[BACKUP] Could not decompress snapshot {record.get('_id')}: {e}")
+            return {}
+    data = record.get("data")
+    return data if isinstance(data, dict) else {}
 
 
 def _build_zip_from_collections(bot_name: str, collections: dict) -> io.BytesIO:
@@ -387,7 +433,7 @@ def force_backup_to_cluster(
             "window_key":  ts,
             "collections": col_count,
             "docs":        doc_count,
-            "data":        collections,
+            **_pack_snapshot(collections),
         }
         bkp_col.insert_one(snap)
         bkp_client.close()
@@ -815,7 +861,7 @@ def download_cluster_backup_for_month(
         merged: dict = {}  # col_name → {str(_id): doc}
 
         for rec in records:
-            collections_data = rec.get("data", {})
+            collections_data = _unpack_snapshot(rec)
             for col_name_in_rec, col_data in collections_data.items():
                 docs = col_data.get("documents", [])
                 if col_name_in_rec not in merged:
@@ -879,7 +925,7 @@ def list_cluster_backups(
         records = list(
             bkp_col.find(
                 {"bot": bot_name},
-                {"data": 0}   # exclude the heavy payload for listing
+                {"data": 0, "data_gz": 0}   # exclude the heavy payload for listing
             ).sort("backup_date", -1)
         )
         bkp_client.close()
@@ -918,7 +964,7 @@ def download_cluster_backup(
         if not record:
             return None, None
 
-        collections = record.get("data", {})
+        collections = _unpack_snapshot(record)
         ts_str      = record.get("window_key", datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S"))
         filename    = f"bot3_backup_{ts_str}.zip"
 
@@ -965,7 +1011,7 @@ def gdrive_upload_cluster_backup(
             bkp_client.close()
             return {"status": "error", "message": f"Backup record {backup_id} not found."}
 
-        collections = record.get("data", {})
+        collections = _unpack_snapshot(record)
         ts_str      = record.get("window_key", datetime.now(timezone.utc).strftime("%Y-%m-%d"))
         # Filename: DD-MM-YYYY.zip (as displayed in listing)
         try:
@@ -1094,41 +1140,43 @@ def _save_local_daily_backup(bot_name: str, prod_db, now: datetime):
         logger.error(f"[BACKUP] _save_local_daily_backup failed for {bot_name}: {e}")
 
 
-def _upsert_cluster_snapshot(bot_name: str, prod_db, bkp_db, now: datetime):
+def _upsert_cluster_snapshot(bot_name: str, prod_db, bkp_db, now: datetime) -> int:
     """Upsert today's snapshot into MSANodeBackups cluster (one doc per day per bot).
-    Adds week_num, week_label, month_label, year for structured list display."""
-    try:
-        bot_num    = bot_name[-1]
-        bkp_col    = bkp_db[f'bot{bot_num}_backups']
-        _ensure_ttl_index(bkp_col)
-        day_key     = now.strftime('%Y-%m-%d')
-        week_num    = (now.day - 1) // 7 + 1
-        week_label  = f'Week {week_num}'
-        month_label = now.strftime('%B %Y')
-        year        = now.year
-        month_n     = now.month
-        collections = _export_bot_collections(prod_db, bot_name)
-        doc_count   = sum(v.get('count', 0) for v in collections.values())
-        bkp_col.update_one(
-            {'bot': bot_name, 'window_key': day_key},
-            {'$set': {
-                'bot':         bot_name,
-                'window_key':  day_key,
-                'backup_date': now,
-                'backup_type': 'daily',
-                'docs':        doc_count,
-                'data':        collections,
-                'week_num':    week_num,
-                'week_label':  week_label,
-                'month_label': month_label,
-                'year':        year,
-                'month':       month_n,
-            }},
-            upsert=True
-        )
-        logger.info(f'[BACKUP] Cluster snapshot upserted: {bot_name} {day_key} ({doc_count} docs)')
-    except Exception as e:
-        logger.error(f'[BACKUP] _upsert_cluster_snapshot failed for {bot_name}: {e}')
+    Adds week_num, week_label, month_label, year for structured list display.
+    Returns the number of documents saved. RAISES on failure — the caller must never
+    report a backup as successful when nothing was written."""
+    bot_num    = bot_name[-1]
+    bkp_col    = bkp_db[f'bot{bot_num}_backups']
+    _ensure_ttl_index(bkp_col)
+    day_key     = now.strftime('%Y-%m-%d')
+    week_num    = (now.day - 1) // 7 + 1
+    week_label  = f'Week {week_num}'
+    month_label = now.strftime('%B %Y')
+    year        = now.year
+    month_n     = now.month
+    collections = _export_bot_collections(prod_db, bot_name)
+    doc_count   = sum(v.get('count', 0) for v in collections.values())
+    _payload = _pack_snapshot(collections)
+    _unset = {"data_gz": ""} if "data" in _payload else {"data": ""}
+    bkp_col.update_one(
+        {'bot': bot_name, 'window_key': day_key},
+        {'$set': {
+            'bot':         bot_name,
+            'window_key':  day_key,
+            'backup_date': now,
+            'backup_type': 'daily',
+            'docs':        doc_count,
+            **_payload,
+            'week_num':    week_num,
+            'week_label':  week_label,
+            'month_label': month_label,
+            'year':        year,
+            'month':       month_n,
+        }, '$unset': _unset},
+        upsert=True
+    )
+    logger.info(f'[BACKUP] Cluster snapshot upserted: {bot_name} {day_key} ({doc_count} docs)')
+    return doc_count
 
 
 async def weekly_backup_scheduler(
@@ -1164,23 +1212,22 @@ async def weekly_backup_scheduler(
                     await asyncio.sleep(wait_seconds)
 
                 # ── RUN DAILY BACKUP ──────────────────────────────────────────
+                run_now = datetime.now(timezone.utc)
+                prod_client = bkp_client = None
                 try:
-                    run_now    = datetime.now(timezone.utc)
                     prod_client = _backup_mongo_client(mongo_uri, serverSelectionTimeoutMS=10000)
                     bkp_client  = _backup_mongo_client(_write_uri)
                     prod_db     = prod_client[db_name]
                     bkp_db      = bkp_client[_write_db]
 
                     # Save to local folder (skipped on Render — ephemeral disk)
+                    local_saved = False
                     if not _IS_RENDER:
                         _save_local_daily_backup(bot_name, prod_db, run_now)
-                    else:
-                        logger.info(f"[BACKUP] Render detected — skipping local disk write for {bot_name}")
+                        local_saved = True
 
-                    # Upsert to cluster (every day)
-                    _upsert_cluster_snapshot(bot_name, prod_db, bkp_db, run_now)
-
-                    prod_client.close()
+                    # Upsert to cluster (every day) — raises if nothing was written
+                    doc_count = _upsert_cluster_snapshot(bot_name, prod_db, bkp_db, run_now)
 
                     # ── Monthly: last day of month → also build month ZIP ─────
                     _, last_day = monthrange(run_now.year, run_now.month)
@@ -1194,33 +1241,40 @@ async def weekly_backup_scheduler(
                             backup_db_name   = backup_db_name,
                         )
 
-                    is_sunday = run_now.weekday() == 6  # 6 = Sunday
-                    _    = "weekly" if is_sunday else "daily"
-                    _ = len(_BOT_COLLECTIONS.get(bot_name, []))
-                    bkp_client.close()
-
-                    await bot_instance.send_message(
-                        chat_id=owner_id,
-                        text=(
-                            f"✅ <b>{'Weekly' if is_sunday else 'Daily'} Backup</b> — <code>{bot_name}</code>\n"
-                            f"📅 {run_now.strftime('%B %d, %Y — %I:%M %p UTC')}\n"
-                            f"📂 Local folder saved\n"
-                            f"🗄️ Cluster snapshot upserted\n"
-                            f"🕐 TTL: 90 days on cluster"
-                        ),
-                        parse_mode="HTML"
-                    )
+                    # Success is confirmed once a week (Sunday) to keep alerts meaningful;
+                    # every FAILURE is still reported immediately below.
+                    if run_now.weekday() == 6:
+                        await bot_instance.send_message(
+                            chat_id=owner_id,
+                            text=(
+                                f"✅ <b>Weekly Backup Check</b> — <code>{bot_name}</code>\n"
+                                f"📅 {run_now.strftime('%B %d, %Y — %I:%M %p UTC')}\n"
+                                f"🗄️ Cluster snapshot saved: <b>{doc_count:,}</b> documents\n"
+                                + ("📂 Local folder saved\n" if local_saved else "")
+                                + "🔁 Daily snapshots ran all week (failures are alerted instantly)\n"
+                                "🕐 TTL: 90 days on cluster"
+                            ),
+                            parse_mode="HTML"
+                        )
+                    logger.info(f"[BACKUP] Daily backup OK for {bot_name}: {doc_count} docs")
 
                 except Exception as e:
                     logger.error(f"[BACKUP] Daily run failed for {bot_name}: {e}")
                     try:
                         await bot_instance.send_message(
                             chat_id=owner_id,
-                            text=f"❌ <b>Daily backup FAILED</b> — <code>{bot_name}</code>\n<code>{str(e)[:300]}</code>",
+                            text=f"❌ <b>Daily backup FAILED</b> — <code>{bot_name}</code>\n<code>{html.escape(str(e)[:300])}</code>",
                             parse_mode="HTML"
                         )
                     except Exception:
                         pass
+                finally:
+                    for _c in (prod_client, bkp_client):
+                        try:
+                            if _c is not None:
+                                _c.close()
+                        except Exception:
+                            pass
 
                 await asyncio.sleep(60)  # avoid double-run
 
@@ -1249,8 +1303,9 @@ async def _auto_monthly_zip_and_gdrive(
     backup_db_name: str = 'MSANodeBackups',
 ):
     """
-    Auto month-end: build ZIP from cluster for full month → upload to GDrive → notify.
-    No TTL applied (manual only via ACTIVATE TTL button).
+    Auto month-end: build ZIP from cluster for full month → upload to GDrive → flag the
+    month's snapshots as uploaded → notify. (Snapshots always expire after 90 days via
+    the TTL index on backup_date.)
     """
     month_label = now.strftime('%B %Y')
     try:
@@ -1292,13 +1347,30 @@ async def _auto_monthly_zip_and_gdrive(
 
         gd_status, file_id = await loop.run_in_executor(None, _upload)
 
+        # Mark this month's cluster snapshots as safely on Google Drive (the TTL early-
+        # warning auditor relies on this flag; previously nothing ever set it).
+        def _mark_uploaded():
+            _month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            _c = _backup_mongo_client(backup_mongo_uri or MONGO_URI)
+            try:
+                _c[backup_db_name][f"bot{bot_name[-1]}_backups"].update_many(
+                    {"bot": bot_name, "backup_date": {"$gte": _month_start, "$lte": now}},
+                    {"$set": {"gdrive_uploaded": True, "gdrive_uploaded_at": now, "gdrive_file": filename}}
+                )
+            finally:
+                _c.close()
+        try:
+            await loop.run_in_executor(None, _mark_uploaded)
+        except Exception as _mark_err:
+            logger.warning(f"[BACKUP] Could not flag {bot_name} {month_label} snapshots as uploaded: {_mark_err}")
+
         if gd_status == 'exists':
             await bot_instance.send_message(
                 chat_id=owner_id,
                 text=(
                     f'Auto Monthly GDrive — {bot_name.upper()}: {month_label}\n'
                     f'File already on GDrive: {filename}\n'
-                    f'No duplicate uploaded. No TTL applied.'
+                    f'No duplicate uploaded.'
                 ), parse_mode='HTML'
             )
             return
@@ -1321,7 +1393,7 @@ async def _auto_monthly_zip_and_gdrive(
                 f'File: {filename}\n'
                 f'Size: {size_mb:.2f} MB\n'
                 f'GDrive ID: {file_id}\n\n'
-                f'No TTL applied — use ACTIVATE TTL to enable auto-deletion.\n'
+                f'Cluster snapshots stay 90 days, then expire automatically.\n'
                 f'Main DB untouched.'
             ), parse_mode='HTML'
         )

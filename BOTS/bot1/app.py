@@ -12,7 +12,7 @@ import time
 import traceback
 from aiogram import types
 
-from bot1.config import BACKUP_MONGO_DB_NAME, BACKUP_MONGO_URI, MONGO_DB_NAME, MONGO_URI, OWNER_ID, PORT, REPORT_TIMEZONE, TZ, _WEBHOOK_PATH, _WEBHOOK_SECRET, _WEBHOOK_URL, bot, dp, health_stats, logger, monthly_export_scheduler, now_local, set_runtime_bot_identity, weekly_backup_scheduler
+from bot1.config import OWNER_ID, PORT, REPORT_TIMEZONE, TZ, _WEBHOOK_PATH, _WEBHOOK_SECRET, _WEBHOOK_URL, bot, dp, health_stats, logger, now_local, set_runtime_bot_identity
 from bot1.handlers import register_all_handlers
 from bot1.middlewares.anti_flood import AntiFloodMiddleware
 from bot1.middlewares.ban_gate import BanGateMiddleware
@@ -160,43 +160,10 @@ async def main():
             # S3 (behavior wins) fires via check_and_fire_behavior_wins() — event-driven, no background task needed
         ]
         
-        # ── NEW: Unified weekly backup (reads PROD → writes to BACKUP cluster) ──
-        _b1_backup_uri = BACKUP_MONGO_URI or MONGO_URI
-        _b1_backup_db  = BACKUP_MONGO_DB_NAME or "MSANodeBackups"
-        if not BACKUP_MONGO_URI:
-            logger.warning("⚠️ BACKUP_MONGO_URI not set — bot1 weekly backup falling back to PROD cluster!")
-        if weekly_backup_scheduler:
-            tasks.append(asyncio.create_task(
-                weekly_backup_scheduler(
-                    bot_instance=bot,
-                    bot_name="bot1",
-                    owner_id=OWNER_ID,
-                    mongo_uri=MONGO_URI,
-                    db_name=MONGO_DB_NAME,
-                    backup_mongo_uri=_b1_backup_uri,
-                    backup_db_name=_b1_backup_db
-                ),
-                name="weekly_backup_bot1"
-            ))
-        
-        # ── NEW: Month-end auto-export (last day of month → GDrive upload) ──
-        if monthly_export_scheduler:
-            tasks.append(asyncio.create_task(
-                monthly_export_scheduler(
-                    bot_instance=bot,
-                    bot_name="bot1",
-                    owner_id=OWNER_ID,
-                    mongo_uri=MONGO_URI,
-                    db_name=MONGO_DB_NAME,
-                    backup_mongo_uri=_b1_backup_uri,
-                    backup_db_name=_b1_backup_db
-                ),
-                name="monthly_export_bot1"
-            ))
-        
-        # ⚠️ DEPRECATED: Old 12h backups (auto_backup_bot1, monthly_json_delivery_bot1) are disabled
-        # They are replaced by the unified weekly+monthly-end system above
-        
+        # Backups: Bot 1's data is backed up by Bot 2 (single owner — one nightly snapshot,
+        # one month-end GDrive ZIP, one set of alerts). Running it here too produced
+        # duplicate backups, duplicate GDrive uploads and duplicate owner alerts.
+
         logger.info(f"✅ {len(tasks)} background tasks started: {[t.get_name() for t in tasks]}")
 
         # ── Startup notification to owner ────────────────────────
@@ -212,7 +179,7 @@ async def main():
                 f"📊 Daily Reports: ✅ Scheduled (8:40 AM &amp; PM {REPORT_TIMEZONE})\n"
                 f"🗑️ Ticket Archiver: ✅ Active\n"
                 f"💾 State Persistence: ✅ Enabled\n"
-                f"🗄️ Auto-Backup: ✅ Daily 23:59 UTC + Month-End GDrive ZIP\n\n"
+                f"🗄️ Auto-Backup: ✅ Managed by Bot 2 (daily snapshot + month-end GDrive ZIP)\n\n"
                 f"<b>Started:</b> {now_tz.strftime('%B %d, %Y — %I:%M:%S %p %Z')}\n"
                 f"<b>Continued from save:</b> {continued_from}\n\n"
                 "<i>All systems operational — Scaling ready</i>",
@@ -225,7 +192,8 @@ async def main():
         if _WEBHOOK_URL:
             # ── WEBHOOK MODE (production) ───────────────────────────────────
             logger.info("🔄 Starting in WEBHOOK mode...")
-            await bot.delete_webhook(drop_pending_updates=True)
+            # set_webhook atomically replaces any previous webhook. Pending updates are
+            # KEPT so /start taps and ticket messages sent during a redeploy aren't lost.
             await bot.set_webhook(
                 url=_WEBHOOK_URL,
                 secret_token=_WEBHOOK_SECRET,
@@ -284,15 +252,15 @@ async def main():
             m = int((uptime.total_seconds() % 3600) // 60)
             await bot.send_message(
                 OWNER_ID,
-                f"🛑 **BOT 1 — SHUTDOWN**\n\n"
-                f"**Uptime this session:** {h}h {m}m\n"
-                f"**Errors Caught:** {health_stats['errors_caught']}\n"
-                f"**Auto-Healed:** {health_stats['auto_healed']}\n"
-                f"**Owner Alerts:** {health_stats['owner_notified']}\n"
-                f"**Reports Sent:** {health_stats['reports_sent']}\n\n"
-                f"**Shutdown at:** {now_tz.strftime('%B %d, %Y — %I:%M:%S %p %Z')}\n\n"
-                "_State persisted. Will resume counts on restart._",
-                parse_mode=ParseMode.MARKDOWN
+                f"🛑 <b>BOT 1 — SHUTDOWN</b>\n\n"
+                f"<b>Uptime this session:</b> {h}h {m}m\n"
+                f"<b>Errors Caught:</b> {health_stats['errors_caught']}\n"
+                f"<b>Auto-Healed:</b> {health_stats['auto_healed']}\n"
+                f"<b>Owner Alerts:</b> {health_stats['owner_notified']}\n"
+                f"<b>Reports Sent:</b> {health_stats['reports_sent']}\n\n"
+                f"<b>Shutdown at:</b> {now_tz.strftime('%B %d, %Y — %I:%M:%S %p %Z')}\n\n"
+                "<i>State persisted. Will resume counts on restart.</i>",
+                parse_mode=ParseMode.HTML
             )
         except Exception:
             pass
@@ -303,10 +271,9 @@ async def main():
             pass
 
         # ── Stop health check web server ─────────────────────────
-        if health_runner and hasattr(health_runner, "cleanup") and callable(getattr(health_runner, "cleanup", None)):
+        if health_runner is not None:
             try:
-                _cleanup = getattr(health_runner, "cleanup")
-                await _cleanup()
+                await health_runner.cleanup()
                 logger.info("🌐 Health check server stopped")
             except Exception:
                 pass
@@ -339,4 +306,7 @@ def run_forever():
             logger.info(f"♻️ Auto-restarting in {_restart_delay} seconds...")
             time.sleep(_restart_delay)
             _restart_delay = min(_restart_delay * 2, 60)
-            os.execv(sys.executable, [sys.executable, _script_path])
+            _argv = [sys.executable, _script_path]
+            if sys.platform == "win32":
+                _argv = [f'"{a}"' if " " in a and not a.startswith('"') else a for a in _argv]
+            os.execv(sys.executable, _argv)

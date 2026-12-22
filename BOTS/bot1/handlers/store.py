@@ -1,6 +1,7 @@
 """Bot 1 module: `bot1.handlers.store`."""
 from aiogram import F
 import html
+import inspect
 from aiogram.fsm.context import FSMContext
 from aiogram.types import InlineKeyboardButton
 from aiogram.types import InlineKeyboardMarkup
@@ -20,12 +21,44 @@ from bot1.handlers.reviews import rate_agent_handler
 from bot1.handlers.search import search
 from bot1.handlers.support import back_to_menu_handler, support_menu
 from bot1.schedulers.engagement import check_and_fire_behavior_wins
-from bot1.services.anti_spam import anti_spam, safe_delete_message
+from bot1.services.anti_spam import anti_spam
 from bot1.services.credits import _CREDITS_LEDGER_MAX, _check_leaderboard_shifts, _get_msa_credits, get_economy_settings
 from bot1.services.verification import _require_vault, check_maintenance_mode
 from bot1.states import RewardStoreStates
 
 router = Router(name="store")
+
+
+def _live_item_filter() -> dict:
+    """Items visible in the shop: active and not past their end date (set in Bot 3)."""
+    return {
+        "active": True,
+        "$or": [{"expires_at": {"$exists": False}}, {"expires_at": None}, {"expires_at": {"$gt": now_local()}}],
+    }
+
+
+def _shop_items() -> list:
+    return list(col_store_items.find(_live_item_filter()).sort("cost", 1))
+
+
+def _stock_left(item: dict):
+    """Remaining units, or None when the item has no stock limit."""
+    max_stock = int(item.get("max_stock") or 0)
+    if max_stock <= 0:
+        return None
+    return max(0, max_stock - int(item.get("purchase_count") or 0))
+
+
+def _limits_line(item: dict) -> str:
+    """Short 'N left · ends …' line for the shop (empty when the item has no limits)."""
+    parts = []
+    left = _stock_left(item)
+    if left is not None and left > 0:
+        parts.append(f"📦 Only <b>{left}</b> left")
+    exp = item.get("expires_at")
+    if hasattr(exp, "strftime"):
+        parts.append(f"⏳ Ends {exp.strftime('%d %b, %I:%M %p')}")
+    return "   " + " · ".join(parts) + "\n" if parts else ""
 
 def _build_nav_keyboard() -> ReplyKeyboardMarkup:
     """Entry nav: two buttons — Store and My Vault."""
@@ -102,7 +135,7 @@ async def _send_store_hub(message: types.Message, state: FSMContext, uid: int, u
     """Send the STORE screen with all available items listed and reply buttons."""
     balance = _get_msa_credits(uid)
     try:
-        items = list(col_store_items.find({"active": True}).sort("cost", 1))
+        items = _shop_items()
     except Exception:
         items = []
 
@@ -129,6 +162,8 @@ async def _send_store_hub(message: types.Message, state: FSMContext, uid: int, u
             owned    = item_id in purchased_ids
             if owned:
                 status = "✅ <b>Owned</b>"
+            elif _stock_left(item) == 0:
+                status = "🚫 <b>Sold out</b>"
             elif balance >= cost:
                 status = "✅ <b>You can buy this!</b>"
             else:
@@ -136,6 +171,7 @@ async def _send_store_hub(message: types.Message, state: FSMContext, uid: int, u
             item_lines.append(
                 f"<b>{i}. {name}</b>\n"
                 f"   💰 Cost: <b>{cost} Credits</b>   {status}\n"
+                + ("" if owned else _limits_line(item))
                 + (f"   <i>{desc}</i>\n" if desc else "")
             )
         items_block = "\n".join(item_lines)
@@ -194,6 +230,8 @@ async def _send_vault_hub(message: types.Message, state: FSMContext, uid: int, u
             (e for e in reversed(ledger) if f"Purchase: {itm_name}" in e.get("reason", "")), None
         )
         date_str = safe_format_date(buy_entry["at"], "%b %d, %Y", "N/A") if buy_entry and buy_entry.get("at") else "N/A"
+        if buy_entry and isinstance(buy_entry.get("pts"), (int, float)):
+            itm_cost = abs(int(buy_entry["pts"]))  # what the user actually paid
         item_lines.append(
             f"<b>{i}. {html.escape(str(itm_name))}</b>\n"
             f"   💰 Paid: <b>{itm_cost} Credits</b>   📅 {date_str}"
@@ -215,7 +253,11 @@ async def _send_vault_hub(message: types.Message, state: FSMContext, uid: int, u
 
 
 async def _route_main_menu_if_pressed(message: types.Message, state: FSMContext) -> bool:
-    """If user pressed any main menu button while inside a store state, route cleanly without trapping."""
+    """If user pressed any main menu button while inside a store state, route cleanly without trapping.
+
+    Handlers are called UNWRAPPED: their rate_limit/anti_spam wrappers would silently drop
+    the call, because the store handler invoking us still holds this user's processing lock.
+    """
     txt = (message.text or "").strip()
     if not txt:
         return False
@@ -224,7 +266,7 @@ async def _route_main_menu_if_pressed(message: types.Message, state: FSMContext)
     if txt in {"📊 DASHBOARD", "DASHBOARD"}:
         await state.clear()
         try:
-            await dashboard(message)
+            await inspect.unwrap(dashboard)(message)
         except Exception as e:
             logger.error(f"[MENU ROUTE] dashboard error: {e}")
         return True
@@ -233,7 +275,7 @@ async def _route_main_menu_if_pressed(message: types.Message, state: FSMContext)
     if txt in {"🤝 REFERRAL", "REFERRAL"}:
         await state.clear()
         try:
-            await referral_handler(message)
+            await inspect.unwrap(referral_handler)(message)
         except Exception as e:
             logger.error(f"[MENU ROUTE] referral error: {e}")
         return True
@@ -242,7 +284,7 @@ async def _route_main_menu_if_pressed(message: types.Message, state: FSMContext)
     if txt in {"🔍 SEARCH CODE", "SEARCH CODE"}:
         await state.clear()
         try:
-            await search(message, state)
+            await inspect.unwrap(search)(message, state)
         except Exception as e:
             logger.error(f"[MENU ROUTE] search error: {e}")
         return True
@@ -251,7 +293,7 @@ async def _route_main_menu_if_pressed(message: types.Message, state: FSMContext)
     if txt in {"📖 AGENT GUIDE", "AGENT GUIDE"}:
         await state.clear()
         try:
-            await guide(message, state)
+            await inspect.unwrap(guide)(message, state)
         except Exception as e:
             logger.error(f"[MENU ROUTE] guide error: {e}")
         return True
@@ -260,7 +302,7 @@ async def _route_main_menu_if_pressed(message: types.Message, state: FSMContext)
     if "RATE AGENT" in txt.upper():
         await state.clear()
         try:
-            await rate_agent_handler(message, state)
+            await inspect.unwrap(rate_agent_handler)(message, state)
         except Exception as e:
             logger.error(f"[MENU ROUTE] rate_agent error: {e}")
         return True
@@ -269,7 +311,7 @@ async def _route_main_menu_if_pressed(message: types.Message, state: FSMContext)
     if txt in {"📺 WATCH TUTORIAL", "WATCH TUTORIAL", "📺 TUTORIAL"}:
         await state.clear()
         try:
-            await main_tutorial_handler(message, state)
+            await inspect.unwrap(main_tutorial_handler)(message, state)
         except Exception as e:
             logger.error(f"[MENU ROUTE] tutorial error: {e}")
         return True
@@ -278,7 +320,7 @@ async def _route_main_menu_if_pressed(message: types.Message, state: FSMContext)
     if txt in {"📜 RULES", "RULES"}:
         await state.clear()
         try:
-            await rules_regulations(message, state)
+            await inspect.unwrap(rules_regulations)(message, state)
         except Exception as e:
             logger.error(f"[MENU ROUTE] rules error: {e}")
         return True
@@ -287,7 +329,7 @@ async def _route_main_menu_if_pressed(message: types.Message, state: FSMContext)
     if txt in {"📞 SUPPORT", "SUPPORT"}:
         await state.clear()
         try:
-            await support_menu(message, state)
+            await inspect.unwrap(support_menu)(message, state)
         except Exception as e:
             logger.error(f"[MENU ROUTE] support error: {e}")
         return True
@@ -296,7 +338,7 @@ async def _route_main_menu_if_pressed(message: types.Message, state: FSMContext)
     if txt in {"🔙 BACK TO MENU", "🏠 MAIN MENU", "MAIN MENU"}:
         await state.clear()
         try:
-            await back_to_menu_handler(message, state)
+            await inspect.unwrap(back_to_menu_handler)(message, state)
         except Exception as e:
             logger.error(f"[MENU ROUTE] back_to_menu error: {e}")
         return True
@@ -305,7 +347,7 @@ async def _route_main_menu_if_pressed(message: types.Message, state: FSMContext)
     if txt in {"🛍️ REWARD STORE", "🛍 REWARD STORE", "🏪 REWARD STORE", "💎 MSA CREDITS", "REWARD STORE"}:
         await state.clear()
         try:
-            await handle_msa_credits(message, state)
+            await inspect.unwrap(handle_msa_credits)(message, state)
         except Exception as e:
             logger.error(f"[MENU ROUTE] store re-entry error: {e}")
         return True
@@ -377,7 +419,7 @@ async def handle_store_browsing(message: types.Message, state: FSMContext):
         return
 
     # Match tapped button to a numbered store item
-    items = list(col_store_items.find({"active": True}).sort("cost", 1))
+    items = _shop_items()
     matched_item = None
 
     for i, item in enumerate(items, 1):
@@ -418,6 +460,14 @@ async def handle_store_browsing(message: types.Message, state: FSMContext):
             ], resize_keyboard=True)
         )
         await state.set_state(RewardStoreStates.browsing_vault)
+        return
+
+    if _stock_left(matched_item) == 0:
+        await message.answer(
+            f"🚫 <b>{safe_name}</b> is sold out.\n\n<i>Keep stacking credits — new drops land in the shop regularly.</i>",
+            parse_mode="HTML",
+            reply_markup=_build_store_items_keyboard(items, credits_doc.get("purchased_items", [])),
+        )
         return
 
     if balance >= cost:
@@ -470,7 +520,7 @@ async def handle_store_confirm(message: types.Message, state: FSMContext):
     purchased_ids = credits_doc.get("purchased_items", [])
 
     if text == "❌ Cancel":
-        items = list(col_store_items.find({"active": True}).sort("cost", 1))
+        items = _shop_items()
         await state.set_state(RewardStoreStates.browsing_store)
         await message.answer("❌ Purchase cancelled.", reply_markup=_build_store_items_keyboard(items, purchased_ids))
         return
@@ -484,12 +534,20 @@ async def handle_store_confirm(message: types.Message, state: FSMContext):
     item_name     = data.get("pending_item_name", "Item")
     cost          = data.get("pending_item_cost", 0)
 
-    item    = col_store_items.find_one({"item_id": item_id, "active": True})
+    item    = col_store_items.find_one({"item_id": item_id, **_live_item_filter()})
     if not item:
         await message.answer("❌ This item is no longer available.")
-        items = list(col_store_items.find({"active": True}).sort("cost", 1))
+        items = _shop_items()
         await state.set_state(RewardStoreStates.browsing_store)
         await message.answer("Returning to store...", reply_markup=_build_store_items_keyboard(items, purchased_ids))
+        return
+
+    # Always charge the LIVE price/name — the FSM copy may be stale if an admin
+    # edited the item between the detail view and this confirmation.
+    cost      = int(item.get("cost", cost) or 0)
+    item_name = item.get("name", item_name)
+    if cost < 0:
+        await message.answer("❌ This item is not purchasable right now.")
         return
 
     balance = _get_msa_credits(uid)
@@ -497,7 +555,7 @@ async def handle_store_confirm(message: types.Message, state: FSMContext):
     # Debt gate: block purchase if balance is negative (outstanding clawback debt)
     if balance < 0:
         await state.clear()
-        items = list(col_store_items.find({"active": True}).sort("cost", 1))
+        items = _shop_items()
         await state.set_state(RewardStoreStates.browsing_store)
         return await message.answer(
             f"\u26a0\ufe0f *Credit Debt Detected*\n\n"
@@ -507,13 +565,27 @@ async def handle_store_confirm(message: types.Message, state: FSMContext):
             parse_mode=ParseMode.MARKDOWN, reply_markup=_build_store_items_keyboard(items, purchased_ids)
         )
     if balance < cost:
-        items = list(col_store_items.find({"active": True}).sort("cost", 1))
+        items = _shop_items()
         await state.set_state(RewardStoreStates.browsing_store)
         await message.answer(
         f"❌ Not enough credits. You need {cost - balance} more.",
         reply_markup=_build_store_items_keyboard(items, purchased_ids)
         )
         return
+
+    # Reserve one unit first when the item has a stock limit — the conditional $inc means
+    # two buyers can never both get the last copy. Released again if the charge fails.
+    _limited = int(item.get("max_stock") or 0) > 0
+    if _limited:
+        _reserved = col_store_items.update_one(
+            {"item_id": item_id, "$expr": {"$lt": [{"$ifNull": ["$purchase_count", 0]}, "$max_stock"]}},
+            {"$inc": {"purchase_count": 1}},
+        )
+        if _reserved.modified_count == 0:
+            items = _shop_items()
+            await state.set_state(RewardStoreStates.browsing_store)
+            await message.answer("🚫 Sorry — this item just sold out.", reply_markup=_build_store_items_keyboard(items, purchased_ids))
+            return
 
     # Atomic Purchase Deduction & Duplication Check
     _purchase_ts = now_local()
@@ -531,11 +603,17 @@ async def handle_store_confirm(message: types.Message, state: FSMContext):
         }
     )
     if purchase_result.modified_count == 0:
-        await message.answer("❌ **Transaction failed.**\nEither you lack the required credits, or you already own this item.", parse_mode=ParseMode.MARKDOWN)
-        items = list(col_store_items.find({"active": True}).sort("cost", 1))
+        if _limited:
+            col_store_items.update_one({"item_id": item_id}, {"$inc": {"purchase_count": -1}})
+        await message.answer("❌ *Transaction failed.*\nEither you lack the required credits, or you already own this item.", parse_mode=ParseMode.MARKDOWN)
+        items = _shop_items()
         await state.set_state(RewardStoreStates.browsing_store)
         await message.answer("Returning to store...", reply_markup=_build_store_items_keyboard(items, purchased_ids))
         return
+
+    if not _limited:
+        # Sales counter for unlimited items (limited ones were counted when reserved)
+        col_store_items.update_one({"item_id": item_id}, {"$inc": {"purchase_count": 1}})
 
     reward      = item.get("reward_text", "")
     new_balance = max(0, balance - cost)
@@ -552,7 +630,7 @@ async def handle_store_confirm(message: types.Message, state: FSMContext):
         f"💳 <b>Remaining Balance:</b> <code>{new_balance} MSA Credits</code>\n\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"🏆 <b>Your Reward:</b>\n"
-        f"{reward if reward else '<i>Your reward will be delivered by the team shortly.</i>'}",
+        f"{html.escape(reward) if reward else '<i>Your reward will be delivered by the team shortly.</i>'}",
         effect_id=EFFECT_CONFETTI,
         parse_mode="HTML",
         reply_markup=ReplyKeyboardMarkup(keyboard=[
@@ -619,6 +697,8 @@ async def handle_vault_browsing(message: types.Message, state: FSMContext):
         (e for e in reversed(ledger) if f"Purchase: {itm_name}" in e.get("reason", "")), None
     )
     date_str = safe_format_date(buy_entry["at"], "%b %d, %Y  %I:%M %p", "N/A") if buy_entry and buy_entry.get("at") else "N/A"
+    if buy_entry and isinstance(buy_entry.get("pts"), (int, float)):
+        itm_cost = abs(int(buy_entry["pts"]))  # what the user actually paid
 
     await message.answer(
         f"🏆 <b>{html.escape(str(itm_name))}</b>\n"
@@ -628,7 +708,7 @@ async def handle_vault_browsing(message: types.Message, state: FSMContext):
         f"💳 <b>Current Balance:</b> <code>{balance} Credits</code>\n\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━\n\n"
         f"🎁 <b>Your Reward:</b>\n"
-        f"{reward if reward else '<i>Contact the team to claim your reward.</i>'}",
+        f"{html.escape(reward) if reward else '<i>Contact the team to claim your reward.</i>'}",
         parse_mode="HTML",
         reply_markup=_build_vault_items_keyboard(owned_items)
     )
@@ -640,7 +720,7 @@ async def handle_store_refresh(callback: types.CallbackQuery, state: FSMContext)
     uid   = callback.from_user.id
     _ = callback.from_user.first_name or "Agent"
     balance = _get_msa_credits(uid)
-    items   = list(col_store_items.find({"active": True}).sort("cost", 1))
+    items   = _shop_items()
     await callback.answer(f"✅ Balance: {balance} credits | {len(items)} items", show_alert=False)
     # Rebuild reply keyboard
     try:

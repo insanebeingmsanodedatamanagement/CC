@@ -61,8 +61,8 @@ class Bot2BanBlockMiddleware(BaseMiddleware):
         if self._is_unlocked_admin(uid):
             return await handler(event, data)
 
-        # 1. Already banned in Bot 2 scope -> drop silently (zero reply, zero alert noise)
-        if col_banned_users.find_one({"user_id": uid, "scope": "bot2"}):
+        # 1. Banned anywhere (Bot 2 gate or Bot 1) -> drop silently (zero reply, zero alert noise)
+        if col_banned_users.find_one({"user_id": uid}, {"_id": 1}):
             return
 
         # 2. Unknown or locked user -> log attempt, auto-ban at 3 strikes/5m, notify owner, ZERO reply!
@@ -82,9 +82,11 @@ class Bot2BanBlockMiddleware(BaseMiddleware):
             })
             was_banned = False
             if recent_cnt >= 3:
+                # $setOnInsert: NEVER overwrite an existing ban record. The old $set rewrote a
+                # Bot 1 ban's scope to "bot2", which silently lifted that user's Bot 1 ban.
                 col_banned_users.update_one(
                     {"user_id": uid},
-                    {"$set": {
+                    {"$setOnInsert": {
                         "user_id": uid,
                         "scope": "bot2",
                         "banned_by": "SYSTEM",

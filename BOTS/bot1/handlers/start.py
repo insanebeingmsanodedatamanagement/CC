@@ -20,8 +20,8 @@ from bot1.services.anti_spam import anti_spam, rate_limit, safe_delete_message
 from bot1.services.content_delivery import CONTENT_PACKS, check_and_fire_milestone, ensure_ig_cc_code, parse_start_payload, record_content_access, show_access_denied_animation
 from bot1.services.credits import get_economy_settings
 from bot1.services.msa_id import allocate_msa_id, get_user_msa_id
-from bot1.services.tracking import _award_link_credits_if_new, _is_new_unique_click, _store_initial_source, _sync_pre_vault_user
-from bot1.services.verification import _abandonment_nudge_followup, check_channel_membership, check_if_banned, check_maintenance_mode, get_user_verification_status, send_psychological_vault_lock_message, update_verification_status
+from bot1.services.tracking import _award_link_credits_if_new, _is_new_unique_click, _store_entry_item, _store_initial_source, _sync_pre_vault_user
+from bot1.services.verification import _abandonment_nudge_followup, check_channel_membership, check_if_banned, check_maintenance_mode, get_user_verification_status, update_verification_status
 from bot1.states import SearchCodeStates
 
 router = Router(name="start")
@@ -172,9 +172,9 @@ async def cmd_start(message: types.Message, state: FSMContext):
         # 1. Fetch Content by CODE (not by index)
         # Determine which DB field to check based on source
         if source == "ig":
-            pdf_data = col_pdfs.find_one({"ig_start_code": input_code})
+            pdf_data = col_pdfs.find_one({"ig_start_code": input_code, "is_scheduled": {"$ne": True}})  # scheduled drops stay hidden until live
         elif source == "yt":
-            pdf_data = col_pdfs.find_one({"yt_start_code": input_code})
+            pdf_data = col_pdfs.find_one({"yt_start_code": input_code, "is_scheduled": {"$ne": True}})
         else:
             pdf_data = None
         
@@ -266,6 +266,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
                     _store_initial_source(user_id, "IG", first_name)
                 elif source == "yt":
                     _store_initial_source(user_id, "YT", first_name)
+                _store_entry_item(user_id, source.upper(), str(pdf_data.get("index", "")))
 
                 # ── PRE-VAULT SYNC (idempotent) — reads the source just stored above ──
                 # For pre-vault users: syncs vault_joined, allocates MSA ID, writes
@@ -287,7 +288,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
                             col_pdfs.update_one(
                                 {"_id": pdf_data["_id"]},
                                 {
-                                    "$inc": {"ig_start_clicks": 1, "clicks": 1},
+                                    "$inc": {"ig_start_clicks": 1, "clicks": 1, "clicks_this_week": 1},
                                     "$set": {"last_ig_click": now_local(), "last_clicked_at": now_local()}
                                 }
                             )
@@ -297,7 +298,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
                             col_pdfs.update_one(
                                 {"_id": pdf_data["_id"]},
                                 {
-                                    "$inc": {"yt_start_clicks": 1, "clicks": 1},
+                                    "$inc": {"yt_start_clicks": 1, "clicks": 1, "clicks_this_week": 1},
                                     "$set": {"last_yt_click": now_local(), "last_clicked_at": now_local()}
                                 }
                             )
@@ -305,7 +306,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
             except Exception as analytics_err:
                 logger.error(f"⚠️ Analytics tracking failed: {analytics_err}")
             
-            # ── VAULT ACCESS CHECK — No grace pass. Vault first, always. ────────────
+            # ── VAULT ACCESS CHECK — Vault first, always. ────────────
             if not is_in_vault:
                 col_user_verification.update_one(
                     {"user_id": user_id}, {"$set": {"pending_payload": payload}}, upsert=True
@@ -348,7 +349,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
             # =================================================================================
             
             # 1. PREPARE CONTENT
-            first_name = message.from_user.first_name
+            first_name = message.from_user.first_name or ""
             
             # PDF Title
             pdf_title_template = CONTENT_PACKS["PDF_TITLES"][secrets.randbelow(len(CONTENT_PACKS["PDF_TITLES"]))]
@@ -555,55 +556,42 @@ async def cmd_start(message: types.Message, state: FSMContext):
             _fname_yt = message.from_user.first_name or "User"
             _, _ytcode_newly_synced = await _sync_pre_vault_user(user_id, _uname_yt, _fname_yt)
         if not is_in_vault:
-
-            # ── GRACE-PASS CHECK ──────────────────────────────────────────────
-            # First-time users get one free pass through to the MSA code prompt.
-            # Grace is NOT consumed here — it is consumed only after a valid code
-            # is successfully entered (in process_search_code with is_yt_flow).
+            # ── VAULT FIRST — non-members never reach the code prompt ─────────
             user_data = get_user_verification_status(user_id)
-            grace_consumed = True
-            # Also block users who left the vault (ever_verified but not in vault)
             was_ever_verified = user_data.get('ever_verified', False)
-            
-            if was_ever_verified or grace_consumed:
-                # Returning/lapsed user OR grace already used → hard block
-                col_user_verification.update_one({"user_id": user_id}, {"$set": {"pending_payload": payload}}, upsert=True)
-                vault_kb = get_verification_keyboard(user_id, user_data, show_all=not was_ever_verified)
-                if was_ever_verified:
-                    vault_msg = (
-                        f"🔐 **{user_name}, you walked out — and the content moved on without you.**\n\n"
-                        f"You had full access. You chose to leave.\n"
-                        f"Every blueprint and tool that dropped since then? You missed it.\n\n"
-                        f"The blueprint you're trying to reach right now is sitting right there.\n"
-                        f"One rejoin. Instant access. No waiting.\n\n"
-                        f"🛍️ **Rejoin free → unlock everything → get your content now.**\n\n"
-                        f"*The system is patient. But the longer you wait, the more you're behind.*"
-                    )
-                else:
-                    vault_msg = (
-                        f"🔒 **{user_name}, your free pass was used — and that's a good sign.**\n\n"
-                        f"It means you took action. You followed through. That already puts you ahead of most people.\n\n"
-                        f"Now there's one more step — the step that separates people who occasionally get value\n"
-                        f"from people who build on it consistently:\n\n"
-                        f"**Join the MSA Vault. Free. One tap.**\n\n"
-                        f"The moment you join, you unlock:\n"
-                        f"📂 Every blueprint — auto-delivered, no chasing required.\n"
-                        f"🤖 Private AI tools — scripts the public never gets.\n"
-                        f"💎 Vault-only strategies — for people who showed up.\n\n"
-                        f"*You already proved you're serious. The Vault is for people exactly like you.*"
-                    )
-                _vault_ans = await message.answer(vault_msg, reply_markup=vault_kb, parse_mode=ParseMode.MARKDOWN)
-                _locked_ans = await message.answer("🔒 Menu locked until you join the Vault.", reply_markup=ReplyKeyboardRemove())
-                col_user_verification.update_one(
-                    {"user_id": user_id},
-                    {"$set": {
-                        "pending_payload": payload,
-                        "pending_delete_msg_ids": [_vault_ans.message_id, _locked_ans.message_id]
-                    }},
-                    upsert=True
+            vault_kb = get_verification_keyboard(user_id, user_data, show_all=not was_ever_verified)
+            if was_ever_verified:
+                vault_msg = (
+                    f"🔐 **{_escape_md(user_name)}, you walked out — and the content moved on without you.**\n\n"
+                    f"You had full access. You chose to leave.\n"
+                    f"Every blueprint and tool that dropped since then? You missed it.\n\n"
+                    f"The blueprint you're trying to reach right now is sitting right there.\n"
+                    f"One rejoin. Instant access. No waiting.\n\n"
+                    f"🛍️ **Rejoin free → unlock everything → get your content now.**\n\n"
+                    f"*The system is patient. But the longer you wait, the more you're behind.*"
                 )
-                return
-            # ── First-time user: grace available → fall through to MSA code prompt ──
+            else:
+                vault_msg = (
+                    f"🔐 **{_escape_md(user_name)}, this blueprint is Vault-exclusive.**\n\n"
+                    f"MSA codes unlock content for **Vault members only** — and joining is free.\n\n"
+                    f"The moment you join, you unlock:\n"
+                    f"📂 Every blueprint — auto-delivered, no chasing required.\n"
+                    f"🤖 Private AI tools — scripts the public never gets.\n"
+                    f"💎 Vault-only strategies — for people who showed up.\n\n"
+                    f"**Join the MSA Vault below — then tap your link again.**"
+                )
+            _vault_ans = await message.answer(vault_msg, reply_markup=vault_kb, parse_mode=ParseMode.MARKDOWN)
+            _locked_ans = await message.answer("🔒 Menu locked until you join the Vault.", reply_markup=ReplyKeyboardRemove())
+            col_user_verification.update_one(
+                {"user_id": user_id},
+                {"$set": {
+                    "pending_payload": payload,
+                    "pending_delete_msg_ids": [_vault_ans.message_id, _locked_ans.message_id]
+                }},
+                upsert=True
+            )
+            return
+
         msg = await message.answer("📡")
         await asyncio.sleep(ANIM_MEDIUM)
         await msg.edit_text("📡 **CONNECTING TO SOURCE...**", parse_mode=ParseMode.MARKDOWN)
@@ -612,46 +600,24 @@ async def cmd_start(message: types.Message, state: FSMContext):
         await asyncio.sleep(ANIM_SLOW)
         await safe_delete_message(msg)
 
-        # Prompt for MSA Code
-        first_name = message.from_user.first_name
-        
+        # Prompt for MSA Code (vault members only reach this point)
+        first_name = message.from_user.first_name or ""
         cancel_kb = ReplyKeyboardMarkup(
             keyboard=[[KeyboardButton(text="❌ CANCEL")]],
             resize_keyboard=True,
             one_time_keyboard=False
         )
-        
-        # ── Choose prompt based on user type ─────────────────────────────────
-        # First-time user (not in vault, grace available) → onboarding message, NO cancel button
-        # Vault member / returning user → standard MSA code required message WITH cancel button
-        if not is_in_vault:
-            # 🚀 FIRST-TIME USER — AGENT ACTIVATED onboarding (no cancel button in menu)
-            await message.answer(
-                f"⚡ **AGENT ACTIVATED, {_escape_md(first_name)}**\n\n"
-                f"You've just unlocked access to the **MSA NODE** system.\n\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                f"🔑 **ENTER YOUR MSA CODE**\n\n"
-                f"Every piece of premium content — blueprints, AI tools, guides — is unlocked with a unique **MSA Code**.\n\n"
-                f"📸 Find your code on **Instagram** or **YouTube**.\n"
-                f"Then type it below to unlock your first blueprint instantly.\n\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                "`TYPE YOUR MSA CODE BELOW:`",
-                reply_markup=ReplyKeyboardRemove(),
-                parse_mode=ParseMode.MARKDOWN
-            )
-        else:
-            # 🔒 RETURNING / VAULT USER — Standard MSA code prompt with cancel button
-            await message.answer(
-                f"🔒 **MSA CODE REQUIRED**\n\n"
-                f"{_escape_md(first_name)}, the agent is waiting.\n"
-                f"Enter correct **MSA CODE** and get your blueprints Instantly!.\n\n"
-                f"*Precision is key.*\n\n"
-                f"`ENTER MSA CODE BELOW:`\n\n"
-                f"⚪️ Press '**CANCEL**' to cancel this search operation.",
-                reply_markup=cancel_kb,
-                parse_mode=ParseMode.MARKDOWN
-            )
-        
+        await message.answer(
+            f"🔒 **MSA CODE REQUIRED**\n\n"
+            f"{_escape_md(first_name)}, the agent is waiting.\n"
+            f"Enter correct **MSA CODE** and get your blueprints Instantly!.\n\n"
+            f"*Precision is key.*\n\n"
+            f"`ENTER MSA CODE BELOW:`\n\n"
+            f"⚪️ Press '**CANCEL**' to cancel this search operation.",
+            reply_markup=cancel_kb,
+            parse_mode=ParseMode.MARKDOWN
+        )
+
         # Set state to waiting for code
         await state.set_state(SearchCodeStates.waiting_for_code)
         # Set context flag: User came from YT, so we treat them as a YT source user
@@ -686,7 +652,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
         # Select Random Affiliate Footer
         aff_footer_template = CONTENT_PACKS["AFFILIATE_FOOTERS"][secrets.randbelow(len(CONTENT_PACKS["AFFILIATE_FOOTERS"]))]
         try:
-            error_footer = aff_footer_template.format(name=message.from_user.first_name)
+            error_footer = aff_footer_template.format(name=message.from_user.first_name or "")
         except Exception:
             error_footer = aff_footer_template
 
@@ -723,7 +689,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
         _ = str(parsed_data.get("user_id_ref", ""))
         
         # Fetch Content
-        ig_content = col_ig_content.find_one({"cc_code": cc_code})
+        ig_content = col_ig_content.find_one({"cc_code": cc_code, "is_scheduled": {"$ne": True}})
         
         if ig_content:
             # ✅ ENSURE CODE EXISTS - Auto-generate if missing
@@ -751,6 +717,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
                 # ── FIRST-TOUCH SOURCE: MUST run BEFORE sync so the sync reads
                 # the correct source (IGCC) when writing to bot2_user_tracking.
                 _store_initial_source(user_id, "IGCC", first_name)
+                _store_entry_item(user_id, "IGCC", cc_code)
 
                 # ── PRE-VAULT SYNC (idempotent) — reads the source just stored above ──
                 _igcc_newly_synced = False
@@ -766,7 +733,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
                     col_ig_content.update_one(
                         {"_id": content_doc["_id"]},
                         {
-                            "$inc": {"ig_cc_clicks": 1},
+                            "$inc": {"ig_cc_clicks": 1, "clicks_this_week": 1},
                             "$set": {"last_ig_cc_click": now_local()}
                         }
                     )
@@ -783,95 +750,46 @@ async def cmd_start(message: types.Message, state: FSMContext):
             # 🔒 VAULT ACCESS CHECK — Block non-members (already resolved above)
             # ==========================================
             if not is_in_vault:
-                # Check if user has grace-pass available
+                # ── VAULT FIRST — non-members are blocked with the vault lock ──
                 user_data = get_user_verification_status(user_id)
-                grace_allowed = False
-                grace_consumed = True
-                has_grace = grace_allowed and not grace_consumed
-                
-                if not has_grace:
-                    # No grace available — block with vault lock message
-                    col_user_verification.update_one({"user_id": user_id}, {"$set": {"pending_payload": payload}}, upsert=True)
-                    was_ever_verified = user_data.get('ever_verified', False)
-                    vault_kb = get_verification_keyboard(user_id, user_data, show_all=not was_ever_verified)
-                    if was_ever_verified:
-                        vault_msg = (
-                            f"🔐 **{_escape_md(user_name)}, THE VAULT IS CLOSED TO YOU**\n\n"
-                            f"You clicked the link. The content is right there.\n"
-                            f"But the system doesn't deliver to those who walked out.\n\n"
-                            f"**You left the Vault.**\n"
-                            f"That means you left your privileges at the door.\n\n"
-                            f"🛍️ **One action separates you from everything:**\n"
-                            f"Rejoin the Vault → Unlock full delivery. Instantly.\n\n"
-                            f"*The content waits. The clock doesn't.*"
-                        )
-                    else:
-                        vault_msg = (
-                            f"🛑 **Wait. Don't close this, {_escape_md(user_name)}.**\n\n"
-                            f"You are looking for a strategy, but you're missing the bigger picture.\n\n"
-                            f"The people who actually win don't just look for quick tips. They plug into a proven system.\n\n"
-                            f"That is what the Vault is—our private space with the exact tools and steps you need to see real results.\n\n"
-                            f"Your access is waiting inside.\n\n"
-                            "👇 **Stop guessing. Join for free and unlock everything right now.**"
-                        )
-                    _vault_ans = await message.answer(
-                        vault_msg,
-                        reply_markup=vault_kb,
-                        parse_mode=ParseMode.MARKDOWN
+                col_user_verification.update_one({"user_id": user_id}, {"$set": {"pending_payload": payload}}, upsert=True)
+                was_ever_verified = user_data.get('ever_verified', False)
+                vault_kb = get_verification_keyboard(user_id, user_data, show_all=not was_ever_verified)
+                if was_ever_verified:
+                    vault_msg = (
+                        f"🔐 **{_escape_md(user_name)}, THE VAULT IS CLOSED TO YOU**\n\n"
+                        f"You clicked the link. The content is right there.\n"
+                        f"But the system doesn't deliver to those who walked out.\n\n"
+                        f"**You left the Vault.**\n"
+                        f"That means you left your privileges at the door.\n\n"
+                        f"🛍️ **One action separates you from everything:**\n"
+                        f"Rejoin the Vault → Unlock full delivery. Instantly.\n\n"
+                        f"*The content waits. The clock doesn't.*"
                     )
-                    _locked_ans = await message.answer(
-                        "🔒 Menu locked until you rejoin the Vault.",
-                        reply_markup=ReplyKeyboardRemove()
+                else:
+                    vault_msg = (
+                        f"🛑 **Wait. Don't close this, {_escape_md(user_name)}.**\n\n"
+                        f"You are looking for a strategy, but you're missing the bigger picture.\n\n"
+                        f"The people who actually win don't just look for quick tips. They plug into a proven system.\n\n"
+                        f"That is what the Vault is—our private space with the exact tools and steps you need to see real results.\n\n"
+                        f"Your access is waiting inside.\n\n"
+                        "👇 **Stop guessing. Join for free and unlock everything right now.**"
                     )
-                    col_user_verification.update_one(
-                        {"user_id": user_id},
-                        {"$set": {"pending_delete_msg_ids": [_vault_ans.message_id, _locked_ans.message_id]}},
-                        upsert=True
-                    )
-                    return
-                
-                # User has grace — consume it now atomically before delivering content
-                try:
-                    _tg_igcc = message.from_user
-                    col_user_verification.update_one(
-                        {
-                            "user_id": user_id,
-                            "grace_allowed": True,
-                            "grace_consumed": False
-                        },
-                        {
-                            "$set": {
-                                "grace_consumed": True,
-                                "grace_consumed_at": now_local(),
-                                "grace_consumed_via": "IGCC",
-                                # Store specific IGCC code for vault join reward
-                                "grace_item_code": cc_code,  # cc_code is always defined in this igcc_deep_link branch
-                                "last_seen": now_local(),
-                            },
-                            "$setOnInsert": {
-                                # Only written if this creates a brand-new document (user never did /start)
-                                "user_id": user_id,
-                                "first_name": _tg_igcc.first_name if _tg_igcc else None,
-                                "last_name": _tg_igcc.last_name if _tg_igcc else None,
-                                "username": _tg_igcc.username if _tg_igcc else None,
-                                "is_premium": bool(getattr(_tg_igcc, "is_premium", False)) if _tg_igcc else False,
-                                "language_code": getattr(_tg_igcc, "language_code", None) if _tg_igcc else False,
-                                "first_start": now_local(),
-                                "vault_joined": False,
-                                "verified": False,
-                                "ever_verified": False,
-                                "grace_allowed": True,
-                                "onboarding_started_at": now_local(),
-                                "onboarding_step": 0,
-                            }
-                        },
-                        upsert=True
-                    )
-
-                    logger.info(f"✅ Grace-pass consumed for user {user_id} via IGCC")
-                except Exception as grace_err:
-                    logger.error(f"⚠️ Failed to consume grace for user {user_id}: {grace_err}")
-                # Continue to deliver content (grace consumed successfully)
+                _vault_ans = await message.answer(
+                    vault_msg,
+                    reply_markup=vault_kb,
+                    parse_mode=ParseMode.MARKDOWN
+                )
+                _locked_ans = await message.answer(
+                    "🔒 Menu locked until you rejoin the Vault.",
+                    reply_markup=ReplyKeyboardRemove()
+                )
+                col_user_verification.update_one(
+                    {"user_id": user_id},
+                    {"$set": {"pending_delete_msg_ids": [_vault_ans.message_id, _locked_ans.message_id]}},
+                    upsert=True
+                )
+                return
 
             # 🎬 ANIMATION: ACCESSING CONTENT
             msg = await message.answer("◻️")
@@ -1053,50 +971,6 @@ async def cmd_start(message: types.Message, state: FSMContext):
     # Verification = Only vault membership (no YT/IG tracking)
     all_verified = is_in_vault
     
-    # If not verified (not in vault) AND this is a NEW user (never verified before)
-    if not all_verified and not was_ever_verified:
-        grace_consumed = True
-        
-        if not grace_consumed:
-            # ── FIRST-TIME USER: Grace available ─────────────────────────────
-            # Do NOT block them. Let them fall through so they reach the MSA code
-            # prompt or tutorial below. The grace will be consumed after valid delivery.
-            logger.info(f"First-time non-vault user {user_id} — allowing through to MSA code prompt")
-            # Fall through to the verified interface below (skip the vault block)
-        else:
-            # ── RETURNING NON-VAULT USER: Grace consumed, no vault ───────────
-            # Block them with vault join screen
-            join_text = f"""
-✨ **{_escape_md(user_name)}, The System Awaits.**
-
-You've triggered the **MSA NODE Agent V2**. 
-Your requested files, premium blueprints, and AI tools are secured and ready for extraction.
-
-━━━━━━━━━━━━━━━━━━━━
-
-🔒 **STATUS: ACCESS RESTRICTED**
-_You must be an exclusive member to bypass the firewall._
-
-**🔑 UNLOCK FULL ACCESS INSTANTLY:**
-Tap **💎 JOIN VAULT AND UNLOCK LINK** below. 
-It's 100% free, instant, and permanent.
-
-🚀 *Join the Vault, return here, and your agent will automatically deliver your items.*
-"""
-            verification_msg = await msg.edit_text(
-                join_text,
-                reply_markup=get_verification_keyboard(user_id, user_data),
-                parse_mode=ParseMode.MARKDOWN
-            )
-            # Hide menu keyboard for non-vault users
-            await message.answer(
-                "🔒 No access to menu and features",
-                reply_markup=ReplyKeyboardRemove()
-            )
-            # Store verification message ID for later deletion
-            update_verification_status(user_id, verification_msg_id=verification_msg.message_id)
-            return
-    
     # If not verified but WAS verified before (old user who left), just tell them to rejoin
     if not all_verified and was_ever_verified:
         # No tracking needed here — bot2_user_tracking is only written on vault join
@@ -1118,13 +992,9 @@ It's 100% free, instant, and permanent.
         )
         return
     
-    # ── FIRST-TIME NON-VAULT USER BRANCH ────────────────────────────────────
-    # Users who fell through the grace check above (not in vault, grace not consumed,
-    # never verified before) should see a welcome + MSA code prompt, NOT the premium
-    # verified dashboard. This keeps the experience clean and honest.
-    # ⚠️ CRITICAL FIX: vault-first users (joined vault BEFORE ever opening bot) must
-    # NOT enter the code-entry state — they are full members and should go straight
-    # to the verified welcome interface. Only set code-entry state if NOT in vault.
+    # ── FIRST-TIME NON-VAULT USER: strict conversion funnel ─────────────────
+    # Brand-new users (never in the vault) see their referral link + the vault
+    # join gate. Vault members skip this and get the full welcome below.
     if not is_in_vault and not was_ever_verified:
         await safe_delete_message(msg)
         first_name_ft = message.from_user.first_name or "Agent"
@@ -1132,7 +1002,7 @@ It's 100% free, instant, and permanent.
         # ── STRICT CONVERSION FUNNEL ──
         # Step 1: Show referral link (social proof anchor)
         # Step 2: Hard-gate with Vault join CTA (FOMO + live member count)
-        # No free grace, no discovery detour — every new user must join the Vault.
+        # Every new user must join the Vault — no content before joining.
         my_link = make_bot_link(f"ref_{user_id}")
 
         # Fetch live vault member count for FOMO
@@ -1226,15 +1096,21 @@ It's 100% free, instant, and permanent.
                 "*Your turn.*"
             )
 
-        await message.answer(
+        _cta_msg = await message.answer(
             msg_text,
             reply_markup=vault_cta_kb,
             parse_mode=ParseMode.MARKDOWN
         )
         # Lock menu until they join
-        await message.answer(
+        _lock_msg = await message.answer(
             "🔒 Join the Vault above to unlock your full agent menu.",
             reply_markup=ReplyKeyboardRemove()
+        )
+        # Deleted automatically by handle_vault_join once they join
+        col_user_verification.update_one(
+            {"user_id": user_id},
+            {"$set": {"pending_delete_msg_ids": [_cta_msg.message_id, _lock_msg.message_id]}},
+            upsert=True
         )
         logger.info(f"[STRICT] First-time non-vault user {user_id} — shown My-Link + Vault hard gate")
         # Auto Nudge trigger
@@ -1312,14 +1188,3 @@ It's 100% free, instant, and permanent.
         logger.info(f"User {user_id} triggered via YTCODE deep link")
 
     logger.info(f"User {user_id} started with premium interface")
-    
-    # Auto-deliver vault unlock message for unknown plain /start only if grace already consumed
-    # (First-time users: skip vault prompt so they can use the MSA code prompt freely)
-    if not payload:
-        _is_in_vault = await check_channel_membership(user_id)
-        if not _is_in_vault:
-            _udata_plain = get_user_verification_status(user_id)
-            _grace_consumed_plain = _udata_plain.get('grace_consumed', False)
-            if _grace_consumed_plain:
-                # Returning non-vault user → show vault lock
-                await send_psychological_vault_lock_message(user_id)

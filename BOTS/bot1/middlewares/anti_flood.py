@@ -13,7 +13,7 @@ import time
 from datetime import timedelta
 from aiogram import types
 
-from bot1.config import DISABLE_CROSS_BOT_ALERTS, OWNER_ID, TZ, _FREEZE_TRIGGER, _FREEZE_WINDOW, _NOTICE_THROTTLE_SECS, _WARNING_1_DURATION, _WARNING_2_DURATION, _WARNING_DECAY_SECS, _freeze_tracker, bot, invalidate_ban_cache, logger, now_local
+from bot1.config import _BAN_CACHE_TTL_SECS, _ban_cache, user_last_command, DISABLE_CROSS_BOT_ALERTS, OWNER_ID, TZ, _FREEZE_TRIGGER, _FREEZE_WINDOW, _NOTICE_THROTTLE_SECS, _WARNING_1_DURATION, _WARNING_2_DURATION, _WARNING_DECAY_SECS, _freeze_tracker, bot, invalidate_ban_cache, logger, now_local
 from bot1.database import col_banned_users, col_msa_ids, db
 from bot1.middlewares.terminal_log import log_to_terminal
 
@@ -161,6 +161,27 @@ async def auto_ban_spammer(user_id: int, user_name: str, username: str, msa_id: 
         logger.error(f"[AUTO-BAN] Fatal error executing auto-ban for {user_id}: {e}")
 
 
+_MEDIA_GROUP_TTL_SECS = 15.0
+_seen_media_groups: dict[str, float] = {}  # media_group_id -> first-seen ts
+_PRUNE_EVERY_N_EVENTS = 2000
+_event_counter = {"n": 0}
+
+
+def _prune_trackers(now: float) -> None:
+    """Drop idle, clean users and expired album ids so RAM never grows unbounded."""
+    for uid in [u for u, st in _freeze_tracker.items()
+                if st.get("warnings", 0) == 0
+                and now >= st.get("frozen_until", 0)
+                and now - st.get("last_tap", now) > 600]:
+        _freeze_tracker.pop(uid, None)
+    for gid in [g for g, ts in _seen_media_groups.items() if now - ts > _MEDIA_GROUP_TTL_SECS]:
+        _seen_media_groups.pop(gid, None)
+    for uid in [u for u, ts in user_last_command.items() if now - ts > 3600]:
+        user_last_command.pop(uid, None)
+    for uid in [u for u, (ts, _doc) in _ban_cache.items() if now - ts > _BAN_CACHE_TTL_SECS]:
+        _ban_cache.pop(uid, None)
+
+
 class AntiFloodMiddleware(BaseMiddleware):
     """
     Global Anti-Flood & 3-Warning Middleware.
@@ -191,6 +212,11 @@ class AntiFloodMiddleware(BaseMiddleware):
 
         now = time.time()
         user_id = user.id
+
+        _event_counter["n"] += 1
+        if _event_counter["n"] % _PRUNE_EVERY_N_EVENTS == 0:
+            _prune_trackers(now)
+
         state = _freeze_tracker.setdefault(user_id, {
             "warnings": 0,
             "frozen_until": 0.0,
@@ -235,6 +261,16 @@ class AntiFloodMiddleware(BaseMiddleware):
                         except Exception:
                             pass
                 return  # Block handler execution during freeze
+
+        # ── 1b. ALBUMS COUNT AS ONE ACTION ──────────────────
+        # Telegram delivers a 4-10 photo album as separate messages within
+        # milliseconds; counting each one would auto-warn (and eventually ban)
+        # an honest user sending screenshots to support.
+        if is_message and event.media_group_id:
+            gid = f"{user_id}:{event.media_group_id}"
+            if gid in _seen_media_groups:
+                return await handler(event, data)
+            _seen_media_groups[gid] = now
 
         # ── 2. CLEAN BEHAVIOR DECAY ──────────────────────────
         # If user was clean for > 30 minutes, decay warning level by 1

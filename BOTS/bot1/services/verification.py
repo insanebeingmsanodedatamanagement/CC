@@ -2,6 +2,7 @@
 from aiogram.types import InlineKeyboardButton
 from aiogram.types import InlineKeyboardMarkup
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import ReplyKeyboardRemove
 import asyncio
 from datetime import datetime
@@ -9,18 +10,26 @@ import time
 from aiogram import types
 
 import bot1.config as _b1_cfg
-from bot1.config import CHANNEL_LINK, INSTAGRAM_LINK, OWNER_ID, TZ, YOUTUBE_LINK, _escape_md, bot, invalidate_ban_cache, logger, normalize_local_dt, now_local
+from bot1.config import CHANNEL_LINK, OWNER_ID, TZ, YOUTUBE_LINK, _escape_md, bot, invalidate_ban_cache, logger, normalize_local_dt, now_local
 from bot1.database import col_banned_users, col_bot1_settings, col_user_verification
 from bot1.keyboards import get_verification_keyboard
-from bot1.middlewares.terminal_log import log_to_terminal
 
 async def check_channel_membership(user_id: int) -> bool:
     """Check if user is a member of the vault channel"""
     try:
         member = await bot.get_chat_member(_b1_cfg.CHANNEL_ID, user_id)
         return member.status in ['member', 'administrator', 'creator']
-    except Exception:
-        return False
+    except TelegramBadRequest:
+        return False  # Telegram definitively says: not a participant / unknown user
+    except Exception as e:
+        # Transient failure (network blip, FloodWait, 5xx): don't lock a paying member
+        # out of the vault — fall back to the last known DB membership state.
+        logger.warning(f"[VAULT CHECK] get_chat_member failed for {user_id} ({type(e).__name__}); using DB state")
+        try:
+            doc = col_user_verification.find_one({"user_id": user_id}, {"vault_joined": 1})
+            return bool(doc and doc.get("vault_joined"))
+        except Exception:
+            return False
 
 
 def get_user_verification_status(user_id: int, tg_user=None) -> dict:
@@ -50,11 +59,6 @@ def get_user_verification_status(user_id: int, tg_user=None) -> dict:
             # Telegram analytics (captured once on first start, free data)
             "is_premium": is_premium,       # Telegram Premium subscriber flag
             "language_code": language_code,  # e.g. "en", "hi", "ar"
-            # Grace-pass DISABLED — strict conversion model: Vault join required for all content
-            "grace_allowed": False,  # STRICT MODE: No free grace pass for any new user
-            "grace_consumed": True,  # Pre-consume so all grace checks hard-block
-            "grace_consumed_at": now_local(),
-            "grace_consumed_via": "STRICT_MODE",  # Audit trail for this policy change
             # Onboarding scheduler anchor — set now so 24h/48h steps fire correctly
             "onboarding_started_at": now_local(),
             "onboarding_step": 0,  # 0=start, 1=24h sent, 2=48h sent
@@ -99,95 +103,6 @@ def update_verification_status(user_id: int, **kwargs):
     )
 
 
-async def _grace_warm_followup(user_id: int) -> None:
-    """
-    30-second warm follow-up after grace-lock delivery summary.
-    Fires while the user is still hot & in-app. Final urgency push before they go cold.
-    Psychology: Loss-aversion + Social proof + Zero-friction CTA.
-    Non-blocking — called via asyncio.create_task().
-    """
-    try:
-        await asyncio.sleep(30)
-        # Bail if they joined the vault in the last 30 seconds — no nudge needed
-        user_check = col_user_verification.find_one({"user_id": user_id}, {"vault_joined": 1})
-        if user_check and user_check.get("vault_joined"):
-            return
-
-        try:
-            member_count = await bot.get_chat_member_count(_b1_cfg.CHANNEL_ID)
-        except Exception:
-            member_count = col_user_verification.count_documents({"vault_joined": True})
-
-        await bot.send_message(
-            user_id,
-            f"⏳ *Still here?*\n\n"
-            f"The content you just received is the free layer.\n"
-            f"The rest — the part most people never see — is one tap away.\n\n"
-            f"*{member_count:,} people* are already inside.\n"
-            f"They're not waiting. They're already using it.\n\n"
-            f"🔓 *[Join the Vault — it's free]({CHANNEL_LINK})*\n\n"
-            f"_You've seen what we give away for free.\n"
-            f"Imagine what's inside._",
-            parse_mode=ParseMode.MARKDOWN,
-            disable_web_page_preview=True,
-        )
-        log_to_terminal("GRACE_WARM_FOLLOWUP", user_id, "30s warm follow-up sent")
-    except Exception as _gf_err:
-        _s = str(_gf_err).lower()
-        if "forbidden" in _s or "chat not found" in _s:
-            col_user_verification.update_one(
-                {"user_id": user_id},
-                {"$set": {"bot_unreachable": True, "bot_unreachable_reason": str(_gf_err)[:200]}}
-            )
-
-
-async def send_psychological_vault_lock_message(user_id: int):
-    """
-    Fires ~1.5s after grace-pass content delivery. Peak-happiness moment.
-    Psychology: Reciprocity → Contrast → Identity → Urgency → CTA.
-    Also schedules a 30s delayed second nudge for the user still in-app.
-    """
-    try:
-        from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
-        from aiogram.enums import ParseMode
-        await asyncio.sleep(1.5)
-        
-        try:
-            member_count = await bot.get_chat_member_count(_b1_cfg.CHANNEL_ID)
-        except Exception:
-            member_count = col_user_verification.count_documents({"vault_joined": True})
-        count_display = f"{member_count:,}"
-        
-        # ── DELIVERY SUMMARY — Zeigarnik Incomplete Pattern ──
-        msg = (
-            "📦 *DELIVERY SUMMARY — MSA NODE*\n\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-            "✅ *Delivered to you (FREE):*\n"
-            "▸ Blueprint — the framework & concept\n"
-            "▸ Entry-level strategy overview\n\n"
-            "🔒 *Locked — Vault Members Only:*\n"
-            "▸ Full implementation guide (step-by-step)\n"
-            "▸ Advanced tactics & real case studies\n"
-            "▸ Private AI tools to automate the process\n"
-            "▸ Vault-exclusive drops (weekly)\n\n"
-            "━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-            "📊 *Your progress: 50% complete.*\n"
-            "The second half is one tap away — and it's free.\n\n"
-            f"*{count_display} members* have already unlocked the full system.\n\n"
-            "🔓 *Join the Vault to complete your delivery. Zero cost. Always.*"
-        )
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="🔓 UNLOCK REMAINING 50% — FREE", url=CHANNEL_LINK)],
-            [InlineKeyboardButton(text="📸 Instagram", url=INSTAGRAM_LINK),
-             InlineKeyboardButton(text="▶️ YouTube", url=YOUTUBE_LINK)],
-        ])
-        await bot.send_message(user_id, msg, reply_markup=kb, parse_mode=ParseMode.MARKDOWN)
-        # Schedule the 30-second warm follow-up (still in-app, still hot)
-        asyncio.create_task(_grace_warm_followup(user_id), name=f"grace_warm_{user_id}")
-    except Exception as e:
-        logger.error(f"[GRACE LOCK] Failed: {e}")
-
-
 async def _abandonment_nudge_followup(user_id: int, first_name: str = "Agent"):
     """
     60-second abandonment nudge — fires if user started but left without joining.
@@ -199,6 +114,9 @@ async def _abandonment_nudge_followup(user_id: int, first_name: str = "Agent"):
         user_check = col_user_verification.find_one({"user_id": user_id})
         if user_check and user_check.get("vault_joined"):
             return  # They joined, no nudge needed
+        from bot1.services.audience import is_banned
+        if is_banned(user_id):
+            return
 
         # Atomic dedup guard
         result = col_user_verification.update_one(
@@ -220,9 +138,9 @@ async def _abandonment_nudge_followup(user_id: int, first_name: str = "Agent"):
             "Most people stop right here. They click, they look, they leave. "
             "But the ones who actually win are the ones who take the next step.\n\n"
             "Inside the vault, you get everything:\n"
-            "\\- Step-by-step blueprints\n"
-            "\\- Private AI automation tools\n"
-            "\\- A community of elite earners\n\n"
+            "• Step-by-step blueprints\n"
+            "• Private AI automation tools\n"
+            "• A community of elite earners\n\n"
             "*Don't just watch from the sidelines.* The system is ready for you.\n\n"
             "👇 *Tap below. Complete your access. Zero cost.*",
             reply_markup=kb,
@@ -282,7 +200,7 @@ async def check_maintenance_mode(message: types.Message) -> bool:
                 msg_lines = [
                     "🔴  **SYSTEM TEMPORARILY OFFLINE**\n",
                     "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n",
-                    f"👤  **Dear {user_name},**\n\n",
+                    f"👤  **Dear {_escape_md(user_name)},**\n\n",
                     "**MSA NODE AGENT V2** is currently paused for a scheduled maintenance or system upgrade. "
                     "All services are temporarily suspended so our team can deliver you a superior experience upon return.\n\n",
                     "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n",
@@ -310,7 +228,7 @@ async def check_maintenance_mode(message: types.Message) -> bool:
                     "_— MSA NODE Systems_",
                 ]
 
-                final_msg = "".join(msg_lines).replace("{user_name}", user_name)
+                final_msg = "".join(msg_lines).replace("{user_name}", _escape_md(user_name))
 
                 await message.answer(final_msg, parse_mode="Markdown", reply_markup=ReplyKeyboardRemove())
                 logger.info(f"🚫 Maintenance Block: User {user_id} blocked.")

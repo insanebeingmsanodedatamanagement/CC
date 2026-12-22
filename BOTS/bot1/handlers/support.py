@@ -12,9 +12,10 @@ from aiogram import Router
 from aiogram.filters import StateFilter
 import asyncio
 from datetime import timedelta
+import inspect
 from aiogram import types
 
-from bot1.config import ANIM_FAST, ANIM_MEDIUM, ANIM_SLOW, EFFECT_THUMBS_UP, OWNER_ID, REVIEW_LOG_CHANNEL, _escape_md, bot, logger, now_local, safe_answer_with_effect, safe_format_date
+from bot1.config import ANIM_FAST, ANIM_MEDIUM, EFFECT_THUMBS_UP, OWNER_ID, REVIEW_LOG_CHANNEL, _escape_md, bot, logger, now_local, safe_answer_with_effect, safe_format_date
 from bot1.database import col_support_tickets
 from bot1.keyboards import get_banned_user_keyboard, get_resolution_keyboard, get_support_menu, get_user_menu, get_verification_keyboard
 from bot1.services.anti_spam import _check_freeze, anti_spam, rate_limit, safe_delete_message
@@ -299,7 +300,7 @@ async def troubleshooting_handler(message: types.Message):
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-💬 **{first_name}, were you able to fix the issue?**
+💬 **{_escape_md(first_name)}, were you able to fix the issue?**
 
 ✅ Problem solved? Click **RESOLVED**
 🔍 Want to explore other solutions? Click **CHECK OTHER**
@@ -402,7 +403,7 @@ async def other_issues_handler(message: types.Message):
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-💬 **{first_name}, did you find what you were looking for?**
+💬 **{_escape_md(first_name)}, did you find what you were looking for?**
 
 ✅ Got your answer? Click **RESOLVED**
 🔍 Need to check other sections? Click **CHECK OTHER**
@@ -604,7 +605,7 @@ async def raise_ticket_handler(message: types.Message, state: FSMContext):
     msg = await message.answer("🎫 Preparing ticket form...")
     await asyncio.sleep(ANIM_MEDIUM)
     
-    await msg.edit_text(f"📝 **Setting up for {first_name}...**")
+    await msg.edit_text(f"📝 Setting up for {first_name}...")
     await asyncio.sleep(ANIM_MEDIUM)
     await safe_delete_message(msg)
     
@@ -710,11 +711,11 @@ async def process_ticket_submission(message: types.Message, state: FSMContext):
     # Check if user canceled or navigated back
     if issue_text in {"🔙 BACK TO MENU", "🏠 MAIN MENU"}:
         await state.clear()
-        await back_to_menu_handler(message, state)
+        await inspect.unwrap(back_to_menu_handler)(message, state)
         return
     if issue_text == "🔙 BACK TO SUPPORT":
         await state.clear()
-        await support_menu(message, state)
+        await inspect.unwrap(support_menu)(message, state)
         return
     if issue_text.upper() == "CANCEL" or issue_text == "❌ CANCEL":
         await state.clear()
@@ -881,7 +882,9 @@ async def process_ticket_submission(message: types.Message, state: FSMContext):
     is_valid, error_msg = validate_ticket_content(issue_text, user_name)
     if not is_valid:
         await message.answer(error_msg, parse_mode=ParseMode.MARKDOWN)
-        if "INAPPROPRIATE CONTENT DETECTED" in error_msg or "MESSAGE REJECTED" in error_msg:
+        # Strikes only for genuinely abusive content. Formatting rejections (caps, long
+        # numbers, a word that looks like gibberish) just ask the user to rewrite.
+        if "INAPPROPRIATE CONTENT DETECTED" in error_msg:
             warn_count, lock_remaining, _ = _register_support_violation(user_id)
             reason = "Offensive, vulnerable, or spam-like text detected"
             await message.answer(
@@ -910,7 +913,7 @@ async def process_ticket_submission(message: types.Message, state: FSMContext):
             "created_at": {"$gte": now_local() - timedelta(days=7)}
         })
         if _dup:
-            _dup_date = _dup.get("created_at", now_local()).strftime("%B %d, %Y at %I:%M %p")
+            _dup_date = safe_format_date(_dup.get("created_at"), "%B %d, %Y at %I:%M %p", "recently")
             await message.answer(
                 f"⚠️  **DUPLICATE SUBMISSION DETECTED**\n\n"
                 f"**{_escape_md(user_name)}**, we already have a ticket with this exact message submitted on **{_dup_date}**.\n\n"
@@ -930,8 +933,6 @@ async def process_ticket_submission(message: types.Message, state: FSMContext):
         await msg.edit_text(f"[{step}] Submitting Ticket...")
         await asyncio.sleep(0.1)
     
-    await msg.edit_text("✅ Ticket Submitted Successfully!")
-    await asyncio.sleep(ANIM_SLOW)
     await safe_delete_message(msg)
     
     # Get additional user info
@@ -1002,7 +1003,43 @@ async def process_ticket_submission(message: types.Message, state: FSMContext):
 • Mark as resolved: `/resolve {user_id}`
 """
     
-    # Send ticket to admin channel (fallback to OWNER_ID when REVIEW_LOG_CHANNEL is 0 in test/dev)
+    # Count previous tickets for this user
+    previous_tickets_count = col_support_tickets.count_documents({"user_id": user_id})
+    support_count = previous_tickets_count + 1  # Current ticket number
+
+    # 1) Store ticket FIRST — the unique partial index (one open ticket per user)
+    #    is the race guard, so a concurrent duplicate never reaches the admin channel.
+    ticket_record = {
+        "user_id": user_id,
+        "user_name": user_name,
+        "username": message.from_user.username or "none",
+        "msa_id": display_msa_id,
+        "issue_text": issue_text,
+        "character_count": len(issue_text),
+        "has_photo": has_photo,
+        "has_video": has_video,
+        "ticket_type": ticket_type,
+        "status": "open",  # open, resolved
+        "created_at": now,
+        "resolved_at": None,
+        "channel_message_id": None,  # filled in once posted to the admin channel
+        "support_count": support_count  # Track ticket number for this user
+    }
+    try:
+        _ins = col_support_tickets.insert_one(ticket_record)
+    except DuplicateKeyError:
+        logger.warning(f"Duplicate open ticket blocked for user {user_id} (race condition handled)")
+        await state.clear()
+        await message.answer(
+            "⚠️ **REQUEST ALREADY IN QUEUE**\n\n"
+            "A support ticket is already open for your account.\n"
+            "Please wait for admin response before submitting again.",
+            reply_markup=get_support_menu(),
+            parse_mode=ParseMode.MARKDOWN
+        )
+        return
+
+    # 2) Post to admin channel (fallback to OWNER_ID when REVIEW_LOG_CHANNEL is 0 in test/dev)
     _ticket_dest = REVIEW_LOG_CHANNEL or OWNER_ID
     try:
         # Send media first if present, then text ticket message
@@ -1035,17 +1072,20 @@ async def process_ticket_submission(message: types.Message, state: FSMContext):
                 ),
                 parse_mode=ParseMode.MARKDOWN
             )
-        
-        # Send main ticket message and store message_id
+
         channel_msg = await bot.send_message(
             _ticket_dest,
             ticket_msg,
             parse_mode=ParseMode.MARKDOWN
         )
-        channel_message_id = channel_msg.message_id
-        logger.info(f"✅ Ticket submitted by user {user_id} to dest {_ticket_dest} (Type: {ticket_type}, Msg ID: {channel_message_id})")
+        col_support_tickets.update_one(
+            {"_id": _ins.inserted_id}, {"$set": {"channel_message_id": channel_msg.message_id}}
+        )
+        logger.info(f"✅ Ticket submitted by user {user_id} to dest {_ticket_dest} (Type: {ticket_type}, Msg ID: {channel_msg.message_id}, Support #{support_count})")
     except Exception as e:
         logger.error(f"❌ Failed to send ticket to admin channel: {e}")
+        # Roll back so the user isn't locked behind a ticket no admin ever saw
+        col_support_tickets.delete_one({"_id": _ins.inserted_id})
         await message.answer(
             "❌ **SUBMISSION FAILED**\n\n"
             "Could not submit your ticket. Please try again later.",
@@ -1053,42 +1093,6 @@ async def process_ticket_submission(message: types.Message, state: FSMContext):
             parse_mode=ParseMode.MARKDOWN
         )
         await state.clear()
-        return
-    
-    # Count previous tickets for this user
-    previous_tickets_count = col_support_tickets.count_documents({"user_id": user_id})
-    support_count = previous_tickets_count + 1  # Current ticket number
-    
-    # Store ticket in database (LOCK SYSTEM)
-    ticket_record = {
-        "user_id": user_id,
-        "user_name": user_name,
-        "username": message.from_user.username or "none",
-        "msa_id": display_msa_id,
-        "issue_text": issue_text,
-        "has_photo": has_photo,
-        "has_video": has_video,
-        "ticket_type": ticket_type,
-        "status": "open",  # open, resolved
-        "created_at": now,
-        "resolved_at": None,
-        "channel_message_id": channel_message_id,  # Store for editing later
-        "support_count": support_count  # Track ticket number for this user
-    }
-    try:
-        col_support_tickets.insert_one(ticket_record)
-        logger.info(f"Ticket record created for user {user_id} in database (Support #{support_count})")
-    except DuplicateKeyError:
-        # Race-safe handling when another concurrent request already opened one ticket
-        logger.warning(f"Duplicate open ticket blocked for user {user_id} (race condition handled)")
-        await state.clear()
-        await message.answer(
-            "⚠️ **REQUEST ALREADY IN QUEUE**\n\n"
-            "A support ticket is already open for your account.\n"
-            "Please wait for admin response before submitting again.",
-            reply_markup=get_support_menu(),
-            parse_mode=ParseMode.MARKDOWN
-        )
         return
 
     # Record submission for rate limiting
@@ -1185,7 +1189,7 @@ async def my_ticket_handler(message: types.Message):
             f"   📊  Length:     {char_count:,} characters\n\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━\n"
             f"📝  **YOUR SUBMITTED MESSAGE**\n\n"
-            f"_{issue_preview}_\n\n"
+            f"{issue_preview}\n\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
             f"⏰  Expected response within **24–48 hours**.\n"
             f"🔒  You may not submit new tickets while this one is open.\n\n"
@@ -1227,17 +1231,6 @@ async def my_ticket_handler(message: types.Message):
     logger.info(f"User {user_id} viewed ticket history ({total} submitted tickets)")
 
 
-def _esc_md(text: str) -> str:
-    """Escape markdown special characters to prevent format breaking."""
-    if not text:
-        return ""
-    # Only escaping standard Markdown (not MarkdownV2 which requires all chars)
-    escape_chars = ['_', '*', '[', ']', '(', ')', '~', '`', '>', '#', '+', '-', '=', '|', '{', '}', '.', '!']
-    for char in escape_chars:
-        text = text.replace(char, f"\\{char}")
-    return text
-
-
 def _build_ticket_history_page(tickets: list, page: int, first_name: str) -> str:
     """Build a single page of ticket history (1 ticket per page)."""
     total = len(tickets)
@@ -1248,15 +1241,15 @@ def _build_ticket_history_page(tickets: list, page: int, first_name: str) -> str
     resolved_at = t.get("resolved_at")
     status      = t.get("status", "open")
     ticket_type = t.get("ticket_type", "Text Only")
-    char_count  = t.get("character_count", 0)
+    char_count  = t.get("character_count") or len(t.get("issue_text") or "")
     support_num = t.get("support_count", page + 1)
     issue_text  = (t.get("issue_text") or "")
     # Safe preview — hard-cap at 300 chars so card never exceeds Telegram's 4096-char limit
     _MAX_PREVIEW = 300
     if len(issue_text) > _MAX_PREVIEW:
-        preview = _esc_md(issue_text[:_MAX_PREVIEW]) + "…"
+        preview = _escape_md(issue_text[:_MAX_PREVIEW]) + "…"
     else:
-        preview = _esc_md(issue_text)
+        preview = _escape_md(issue_text)
 
     date_str = safe_format_date(created_at, "%B %d, %Y at %I:%M %p", "Recently")
     status_badge = {
@@ -1279,7 +1272,7 @@ def _build_ticket_history_page(tickets: list, page: int, first_name: str) -> str
         f"**Type:** {ticket_type}\n"
         f"**Characters:** {char_count}\n\n"
         f"📝 **Your Message:**\n"
-        f"_{preview}_\n\n"
+        f"{preview}\n\n"
         "━━━━━━━━━━━━━━━━━━━━━━━━"
     )
 
@@ -1474,7 +1467,7 @@ async def cmd_resolve_ticket(message: types.Message):
 
 @router.message(
     F.text == "🔙 BACK TO MENU",
-    ~StateFilter(SearchCodeStates.waiting_for_code, SearchCodeStates.waiting_for_first_code)
+    ~StateFilter(SearchCodeStates.waiting_for_code)
 )
 @rate_limit(1.5)
 @anti_spam("back_menu")

@@ -15,6 +15,7 @@ import html
 import time
 
 from bot2.services.core_services import _parse_custom_buttons
+from bot2.services.once import claim_once
 from bot2.config import MASTER_ADMIN_ID, OWNER_ID, _fmt_12h, bot, bot_1, format_datetime, logger, now_local, safe_format_date
 from bot2.database import client, col_admins, col_banned_users, col_broadcasts, col_cleanup_backups, col_cleanup_logs, col_msa_ids, col_referrals, col_support_tickets, col_suspended_features, col_user_tracking, col_user_verification, connect_db, db
 from bot2.handlers.core import broadcast_handler
@@ -209,22 +210,20 @@ async def notify_master_admin(error_type: str, error_msg: str, severity: str = "
         m = int((uptime.total_seconds() % 3600) // 60)
 
         msg = (
-            f"{emoji} **BOT 2 ALERT — {severity}**\n"
+            f"{emoji} <b>BOT 2 ALERT — {severity}</b>\n"
             f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"**Type:** `{error_type}`\n"
-            f"**Status:** {heal_status}\n\n"
-            f"**Error:**\n```\n{str(error_msg)[:600]}\n```\n\n"
-            f"**Stats:**\n"
+            f"<b>Type:</b> <code>{html.escape(str(error_type))}</code>\n"
+            f"<b>Status:</b> {heal_status}\n\n"
+            f"<b>Error:</b>\n<pre>{html.escape(str(error_msg)[:1500])}</pre>\n\n"
+            f"<b>Stats:</b>\n"
             f"• Uptime: {h}h {m}m\n"
             f"• Errors Caught: {bot2_health['errors_caught']}\n"
             f"• Auto-Healed: {bot2_health['auto_healed']}\n"
             f"• Alerts Sent: {bot2_health['owner_notified']}\n\n"
-            f"**Time:** {now_local().strftime('%B %d, %Y — %I:%M:%S %p')}\n"
-            f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-            f"_Bot 2 Enterprise Auto-Healer_"
+            f"<b>Time:</b> {now_local().strftime('%B %d, %Y — %I:%M:%S %p')}"
         )
 
-        await bot.send_message(MASTER_ADMIN_ID, msg, parse_mode="Markdown")
+        await bot.send_message(MASTER_ADMIN_ID, msg, parse_mode="HTML")
         print(f"📢 [ALERT] Notified owner: {severity} — {error_type}")
     except Exception as e:
         print(f"❌ Failed to notify owner: {e}")
@@ -309,26 +308,10 @@ async def bot2_auto_heal(error_type: str, error: Exception) -> bool:
             bot2_health["consecutive_failures"] = 0
             return True
 
-        # KeyError / TypeError — typically from a DB document missing an optional field
-        elif error_type in ("KeyError", "TypeError", "AttributeError"):
-            _em = str(error)
-            field_hint = _em.strip("'\"") if _em else "unknown"
-            print(f"🔑 [AUTO-HEAL] {error_type} on field '{field_hint}' — suppressed (legacy/missing DB field). "
-                  f"Ensure all documents contain this field or use .get() instead of [] access.")
-            bot2_health["auto_healed"] += 1
-            bot2_health["consecutive_failures"] = 0
-            return True
-
-        # ValueError / IndexError — typically from bad user input parsing
-        elif error_type in ("ValueError", "IndexError"):
-            _em = str(error)
-            print(f"📋 [AUTO-HEAL] {error_type} — user input parse error suppressed: {_em[:80]}")
-            bot2_health["auto_healed"] += 1
-            bot2_health["consecutive_failures"] = 0
-            return True
-
         # DuplicateKeyError — MongoDB index conflict (e.g. index_1 null collision)
-        elif error_type == "DuplicateKeyError" or "duplicate key error" in err_str:
+        elif (error_type == "DuplicateKeyError" or "duplicate key error" in err_str) and (
+            "bot2_broadcasts" in err_str and "index" in err_str
+        ):
             print("🔑 [AUTO-HEAL] DuplicateKeyError detected — fixing index_1 and cleaning null index fields...")
             try:
                 col_broadcasts.update_many({"status": "scheduled"}, {"$unset": {"index": ""}})
@@ -359,59 +342,76 @@ async def bot2_auto_heal(error_type: str, error: Exception) -> bool:
 import traceback
 
 
+_recent_error_times: list = []
+_CRITICAL_WINDOW_SECS = 300   # 5+ unhandled errors within 5 minutes = CRITICAL
+_CRITICAL_BURST = 5
+
+
 async def bot2_global_error_handler(event: types.ErrorEvent):
-    traceback.print_exc()
-    """Global error handler — catches ALL unhandled errors in bot2 handlers"""
-    _ = event.update
+    """Global error handler — catches ALL unhandled errors in bot2 handlers."""
     exception = event.exception
     try:
-        bot2_health["errors_caught"] += 1
-        bot2_health["last_error"] = now_local()
-        bot2_health["last_error_type"] = type(exception).__name__
-        bot2_health["consecutive_failures"] += 1
-
         err_type = type(exception).__name__
         err_msg = str(exception)
-        print(f"❌ [BOT2 ERROR] {err_type}: {err_msg[:200]}")
+        tb = "".join(traceback.format_exception(type(exception), exception, exception.__traceback__))
+        logger.error(f"[BOT2 ERROR] {err_type}: {err_msg[:300]}\n{tb[-2000:]}")
 
-        # Try auto-heal first
+        bot2_health["errors_caught"] += 1
+        bot2_health["last_error"] = now_local()
+        bot2_health["last_error_type"] = err_type
+
         healed = await bot2_auto_heal(err_type, exception)
 
-        # Determine severity
+        # Escalate only on a real burst (the old counter never reset, so after 5 errors
+        # ever, EVERY later error was reported as CRITICAL)
+        now_ts = time.monotonic()
+        if not healed:
+            _recent_error_times.append(now_ts)
+        while _recent_error_times and now_ts - _recent_error_times[0] > _CRITICAL_WINDOW_SECS:
+            _recent_error_times.pop(0)
+        bot2_health["consecutive_failures"] = len(_recent_error_times)
+
         err_lower = err_msg.lower()
-        if "critical" in err_lower or "fatal" in err_lower or bot2_health["consecutive_failures"] >= 5:
+        if len(_recent_error_times) >= _CRITICAL_BURST or "fatal" in err_lower:
             severity = "CRITICAL"
         elif healed:
             severity = "WARNING"
         else:
             severity = "ERROR"
 
-        # Suppress noisy Telegram operational errors — never notify owner for these
+        # Telegram operational noise — never worth an owner alert
         _silent_patterns = [
             "can't parse entities", "message can't be edited",
             "message is not modified", "message to edit not found",
+            "message to delete not found", "query is too old",
             "chat not found", "user not found",
-            "bot was blocked", "deactivated", "kicked"
+            "bot was blocked", "deactivated", "kicked",
         ]
-        is_silent = any(p in err_msg.lower() for p in _silent_patterns)
+        is_silent = any(p in err_lower for p in _silent_patterns)
 
-        # Notify owner if not healed or if critical (but never for silent patterns)
-        if (not healed or severity == "CRITICAL") and not is_silent:
-            await notify_master_admin(err_type, err_msg, severity, healed)
-        elif is_silent:
-            print(f"🔕 [BOT2] Silent error suppressed (no owner alert): {err_type}")
+        if not is_silent and (not healed or severity == "CRITICAL"):
+            await notify_master_admin(err_type, f"{err_msg}\n\n{tb[-700:]}", severity, healed)
 
-        print(f"🏥 [BOT2] Error handled. Auto-healed: {healed}")
+            # Tell the admin who pressed the button that it failed (instead of silence)
+            try:
+                upd = event.update
+                target = (upd.message if upd and upd.message else
+                          upd.callback_query.message if upd and upd.callback_query else None)
+                if upd and upd.callback_query:
+                    await upd.callback_query.answer("⚠️ That action failed — details sent to the owner.", show_alert=True)
+                elif target:
+                    await target.answer("⚠️ That action failed — details were sent to the owner. Please try again.")
+            except Exception:
+                pass
         return True
 
     except Exception as handler_err:
-        print(f"💥 CRITICAL: Bot2 error handler crashed: {handler_err}")
+        logger.critical(f"Bot2 error handler crashed: {handler_err}")
         try:
             await bot.send_message(
                 MASTER_ADMIN_ID,
-                f"🔴🔴🔴 **BOT 2 CRITICAL FAILURE**\n\n"
-                f"The error handler itself crashed!\n```{str(handler_err)[:300]}```",
-                parse_mode="Markdown"
+                f"🔴 <b>BOT 2 — ERROR HANDLER CRASHED</b>\n<code>{html.escape(str(handler_err)[:300])}</code>",
+                parse_mode="HTML"
             )
         except Exception:
             pass
@@ -483,6 +483,13 @@ async def anomaly_detection_scheduler():
     Feature #11.
     """
     while True:
+        # Measure COMPLETE days only: run at 23:55 local. (Running at boot / every 24h from
+        # boot compared a partial day against full-day averages → false "anomaly" alerts.)
+        _now = now_local()
+        _next = _now.replace(hour=23, minute=55, second=0, microsecond=0)
+        if _next <= _now:
+            _next += timedelta(days=1)
+        await asyncio.sleep((_next - _now).total_seconds())
         try:
             now  = now_local()
             today_key = now.strftime("%Y-%m-%d")
@@ -536,15 +543,15 @@ async def anomaly_detection_scheduler():
                     except Exception as _alert_err:
                         print(f"[ANOMALY] Alert send failed: {_alert_err}")
 
-            print(f"[ANOMALY] Snapshot saved for {today_key}: "
-                  f"users={new_users_today}, joins={vault_joins_today}, tickets={tickets_today}")
+            logger.info(f"[ANOMALY] Snapshot saved for {today_key}: "
+                        f"users={new_users_today}, joins={vault_joins_today}, tickets={tickets_today}")
 
         except asyncio.CancelledError:
             break
         except Exception as _e:
-            print(f"[ANOMALY] Scheduler error: {_e}")
+            logger.error(f"[ANOMALY] Scheduler error: {_e}")
 
-        await asyncio.sleep(24 * 3600)
+        await asyncio.sleep(120)  # step past 23:55 before computing the next run
 
 
 @router.message(F.text.in_({"📈 GROWTH TRENDS", "📈 GROWTH"}))
@@ -829,8 +836,14 @@ async def run_smart_auto_engagement(manual_trigger: bool = False) -> dict:
     ) - {None}
     exclude_uids |= recent_ae_uids
 
-    # Fetch all verified vault users
-    all_users = list(col_user_verification.find({"vault_joined": True}, {"user_id": 1, "first_start": 1, "last_start": 1}))
+    # Fetch reachable vault members. Bot 1 records activity in `last_seen` (there is no
+    # `last_start` in bot1_user_verification — the old field made the active-user shield a no-op).
+    all_users = list(col_user_verification.find(
+        {"vault_joined": True, "bot_unreachable": {"$ne": True}},
+        {"user_id": 1, "first_start": 1, "last_seen": 1, "last_auto_promo_at": 1}
+    ))
+    # Shared anti-spam gap with Bot 1's own nudges (Bot 1 stamps/reads last_auto_promo_at)
+    shared_gap_cutoff = now - timedelta(hours=48)
     
     sent_count = 0
     max_run_limit = 30
@@ -886,8 +899,11 @@ async def run_smart_auto_engagement(manual_trigger: bool = False) -> dict:
         if not uid or uid in exclude_uids:
             continue
 
-        last_start  = _to_dt(user.get("last_start"))
+        last_start  = _to_dt(user.get("last_seen"))
         first_start = _to_dt(user.get("first_start"))
+        _last_promo = _to_dt(user.get("last_auto_promo_at"))
+        if _last_promo and _last_promo >= shared_gap_cutoff:
+            continue  # Bot 1 (or a previous run) nudged this user within 48h
 
         # Anti-Irritation Rule: Do NOT send to users active in last 3 days
         if last_start and last_start >= active_shield_cutoff:
@@ -918,8 +934,19 @@ async def run_smart_auto_engagement(manual_trigger: bool = False) -> dict:
                     "segment": selected_segment,
                     "sent_at": now
                 })
+                # Let Bot 1's schedulers see this nudge too (shared 48h gap)
+                col_user_verification.update_one(
+                    {"user_id": uid},
+                    {"$set": {"last_auto_promo_at": now, f"nudge_history.bot2_{selected_segment.lower()}": now}}
+                )
                 await asyncio.sleep(0.5)
             except Exception as e:
+                _es = str(e).lower()
+                if "forbidden" in _es or "blocked" in _es or "deactivated" in _es or "chat not found" in _es:
+                    col_user_verification.update_one(
+                        {"user_id": uid},
+                        {"$set": {"bot_unreachable": True, "bot_unreachable_reason": str(e)[:200]}}
+                    )
                 logger.debug(f"[AUTO_ENGAGE] Skip {uid}: {e}")
 
     # Update config stats
@@ -937,9 +964,16 @@ async def run_smart_auto_engagement(manual_trigger: bool = False) -> dict:
 
 async def smart_auto_engage_scheduler():
     """Runs Smart Auto-Engagement Engine automatically every day."""
-    logger.info("[AUTO_ENGAGE] Scheduler initialized — auto behavioral re-engagement active")
-    await asyncio.sleep(300)  # 5 min warm-up after boot
+    logger.info("[AUTO_ENGAGE] Scheduler initialized — daily at 12:00 local")
     while True:
+        # Fixed daytime slot (the old "every 24h from boot" could DM users at 3 AM)
+        _now = now_local()
+        _next = _now.replace(hour=12, minute=0, second=0, microsecond=0)
+        if _next <= _now:
+            _next += timedelta(days=1)
+        await asyncio.sleep((_next - _now).total_seconds())
+        if not claim_once(f"auto_engage:{now_local().date()}"):
+            continue  # another instance already ran today
         try:
             res = await run_smart_auto_engagement(manual_trigger=False)
             logger.info(f"[AUTO_ENGAGE] Daily automated run completed: {res}")
@@ -947,7 +981,7 @@ async def smart_auto_engage_scheduler():
             break
         except Exception as e:
             logger.error(f"[AUTO_ENGAGE] Scheduler error: {e}")
-        await asyncio.sleep(86400)  # Runs daily (every 24 hours)
+        await asyncio.sleep(120)
 
 
 def _get_auto_engage_kb(enabled: bool) -> ReplyKeyboardMarkup:
@@ -1217,7 +1251,8 @@ async def ticket_push_scheduler():
             # Find tickets not yet push-notified
             unnotified = list(col_support_tickets.find(
                 {"push_notified": {"$ne": True}, "status": "open"},
-                {"_id": 1, "user_id": 1, "first_name": 1, "message": 1, "category": 1, "created_at": 1, "ticket_id": 1}
+                {"_id": 1, "user_id": 1, "user_name": 1, "username": 1, "first_name": 1, "issue_text": 1,
+                 "message": 1, "ticket_type": 1, "category": 1, "msa_id": 1, "created_at": 1, "ticket_id": 1}
             ).sort("created_at", -1).limit(20))
 
             for ticket in unnotified:
@@ -1227,19 +1262,18 @@ async def ticket_push_scheduler():
                     continue
 
                 uid    = ticket.get("user_id", "?")
-                fname  = ticket.get("first_name") or f"User {uid}"
-                cat    = ticket.get("category", "General")
-                preview = (ticket.get("message") or "")[:120]
-                created_str = ""
-                if ticket.get("created_at"):
-                    try: created_str = ticket["created_at"].strftime("%b %d  %I:%M %p")
-                    except Exception: pass
+                # Bot 1 stores tickets as user_name / issue_text / ticket_type
+                fname  = ticket.get("user_name") or ticket.get("first_name") or f"User {uid}"
+                cat    = ticket.get("ticket_type") or ticket.get("category") or "Text Only"
+                preview = (ticket.get("issue_text") or ticket.get("message") or "")[:200]
+                created_str = safe_format_date(ticket.get("created_at"), "%b %d  %I:%M %p", "")
 
                 alert_text = (
                     f"🎫 <b>NEW SUPPORT TICKET</b>\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━━\n\n"
                     f"👤 <b>{html.escape(str(fname))}</b> (ID: <code>{uid}</code>)\n"
-                    f"🏷️ Category: {html.escape(str(cat))}\n"
+                    f"🆔 MSA: <code>{html.escape(str(ticket.get('msa_id') or '—'))}</code>\n"
+                    f"🏷️ Type: {html.escape(str(cat))}\n"
                     f"🕐 {created_str}\n\n"
                     f"💬 <i>{html.escape(preview)}</i>\n\n"
                     f"Ticket ID: <code>{tid_str}</code>\n"

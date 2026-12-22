@@ -67,7 +67,12 @@ def anti_spam(command_name: str):
             try:
                 return await handler(message, *args, **kwargs)
             except Exception as e:
-                logger.error(f"Error in {command_name} for user {user_id}: {e}")
+                # Full traceback (was a one-line message that hid the failing line)
+                logger.exception(f"Error in {command_name} for user {user_id}: {e}")
+                try:
+                    await message.answer("⚠️ Something went wrong on our side. Please try again in a moment.")
+                except Exception:
+                    pass
             finally:
                 clear_user_processing(user_id)
         return wrapper

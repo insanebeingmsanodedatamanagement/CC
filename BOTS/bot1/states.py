@@ -4,7 +4,6 @@ from aiogram.fsm.state import StatesGroup
 
 class SearchCodeStates(StatesGroup):
     waiting_for_code = State()
-    waiting_for_first_code = State()
 
 
 class SupportStates(StatesGroup):

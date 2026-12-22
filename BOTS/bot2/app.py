@@ -3,18 +3,20 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler
 from aiogram.webhook.aiohttp_server import setup_application
 from aiohttp import web as aiohttp_web
 import asyncio
+from datetime import timedelta
 import html
 import os
 import sys
 
 from bot2.config import BACKUP_MONGO_DB_NAME, BACKUP_MONGO_URI, DISABLE_GDRIVE_IN_TEST, MASTER_ADMIN_ID, MONGO_DB_NAME, MONGO_URI, OWNER_ID, PORT, WEBHOOK_SECRET_TOKEN, _WEBHOOK_PATH, _WEBHOOK_URL, bot, bot_1, dp, format_datetime, logger, now_local
-from bot2.database import _build_mongo_client, col_banned_users, col_broadcasts, col_suspended_features, col_user_tracking, col_user_verification
+from bot2.database import _build_mongo_client, col_banned_users, col_broadcasts
 from bot2.handlers import register_all_handlers
 from bot2.middlewares.ban_gate import Bot2BanBlockMiddleware
+from bot2.middlewares.permission_gate import Bot2PermissionGateMiddleware
 from bot2.handlers.backup import ttl_background_safety_auditor
 from bot2.handlers.power_tools import _reindex_scheduled_broadcasts, anomaly_detection_scheduler, bot2_global_error_handler, bot2_health_monitor, notify_master_admin, schedule_daily_cleanup, smart_auto_engage_scheduler, ticket_push_scheduler
 from bot2.handlers.reports_guides import load_bot2_state, save_bot2_state, schedule_daily_reports, schedule_storage_alerts, schedule_weekly_growth_report, state_auto_save_loop
-from bot2.services.backup_engine import _gdrive_resolve_folder_ids, _get_gdrive_service, monthly_export_scheduler, weekly_backup_scheduler
+from bot2.services.backup_engine import _gdrive_resolve_folder_ids, _get_gdrive_service, weekly_backup_scheduler
 from bot2.services.core_services import _build_inline_keyboard, _send_broadcast_item, bot2_health, get_target_users_for_category, is_broadcast_test_mode_on, normalize_scheduled_broadcast_ids, reindex_broadcasts
 
 async def _health_handler_bot2(request: aiohttp_web.Request) -> aiohttp_web.Response:
@@ -158,6 +160,9 @@ async def _check_gdrive_token_startup():
             pass
 
 
+_STALE_SECS = 300  # a 'sending' broadcast with no heartbeat for 5 min belongs to a dead process
+
+
 async def scheduled_broadcast_runner():
     """
     Background worker loop — runs every 30 seconds.
@@ -185,33 +190,39 @@ async def scheduled_broadcast_runner():
     """
     logger.info("[SCHED_RUNNER] Scheduled broadcast worker loop started (Rich Media + Interactive Buttons Enabled)")
 
-    # Auto-heal on boot: reset any orphaned 'sending' tasks from prior process crash back to 'scheduled'
-    try:
-        col_broadcasts.update_many(
-            {"status": {"$in": ["sending", "queued_by_scheduler", "processing"]}, "is_scheduled": True},
-            {"$set": {"status": "scheduled"}}
-        )
-    except Exception as _heal_err:
-        logger.error(f"[SCHED_RUNNER] Auto-heal on boot error: {_heal_err}")
+    # Crash recovery is heartbeat-based (see _claimable_filter): a broadcast left in
+    # 'sending' by a dead process is taken over after _STALE_SECS and RESUMED for the
+    # users it had not reached yet — never restarted from scratch.
 
     while True:
         try:
             now = now_local()
-            # Find scheduled blasts whose send_at is due
-            due_broadcasts = list(col_broadcasts.find(
-                {"is_scheduled": True, "status": {"$in": ["scheduled", "sending", "queued_by_scheduler", "processing"]}, "send_at": {"$lte": now}}
-            ).sort("send_at", 1))
+            stale_before = now - timedelta(seconds=_STALE_SECS)
+            claimable = {
+                "is_scheduled": True,
+                "send_at": {"$lte": now},
+                "$or": [
+                    {"status": {"$in": ["scheduled", "queued_by_scheduler"]}},
+                    # taken over only if its sender stopped heart-beating (crashed / redeployed)
+                    {"status": {"$in": ["sending", "processing"]},
+                     "$or": [{"sending_heartbeat": {"$lt": stale_before}},
+                             {"sending_heartbeat": {"$exists": False}}]},
+                ],
+            }
+            due_broadcasts = list(col_broadcasts.find(claimable).sort("send_at", 1))
 
             for doc in due_broadcasts:
                 doc_id = doc["_id"]
-                # Atomic lock: update status from 'scheduled'/'sending' -> 'sending'
+                # Atomic claim — exactly one worker/instance wins
                 res = col_broadcasts.update_one(
-                    {"_id": doc_id, "is_scheduled": True, "status": {"$in": ["scheduled", "sending", "queued_by_scheduler", "processing"]}},
-                    {"$set": {"status": "sending", "sending_started_at": now}}
+                    {"_id": doc_id, **claimable},
+                    {"$set": {"status": "sending", "sending_heartbeat": now},
+},
                 )
                 if res.modified_count == 0:
-                    # Another process/worker locked it or status changed; skip
-                    continue
+                    continue  # another instance claimed it
+                if not doc.get("sending_started_at"):
+                    col_broadcasts.update_one({"_id": doc_id}, {"$set": {"sending_started_at": now}})
 
                 category = doc.get("category", "ALL").upper()
                 msg_text = doc.get("message_text") or doc.get("message") or ""
@@ -232,13 +243,12 @@ async def scheduled_broadcast_runner():
                 else:
                     target_user_docs = get_target_users_for_category(category)
                     target_uids = [u["user_id"] for u in target_user_docs if "user_id" in u]
-                    if not target_uids:
-                        # Fallback: query tracking & verification collections if vault filter returned 0 in test environment
-                        all_uids = set(u.get("user_id") for u in col_user_tracking.find({}, {"user_id": 1}) if u.get("user_id"))
-                        all_uids.update(u.get("user_id") for u in col_user_verification.find({}, {"user_id": 1}) if u.get("user_id"))
-                        banned_uids = set(b.get("user_id") for b in col_banned_users.find({}, {"user_id": 1}))
-                        suspended_uids = set(s.get("user_id") for s in col_suspended_features.find({}, {"user_id": 1}))
-                        target_uids = [uid for uid in all_uids if uid and uid not in banned_uids and uid not in suspended_uids]
+
+                # Resume: users already reached by an interrupted run are skipped
+                prior_logs = list(doc.get("sent_logs") or [])
+                already_sent = {lg.get("user_id") for lg in prior_logs}
+                resumed = bool(already_sent)
+                target_uids = [u for u in dict.fromkeys(target_uids) if u not in already_sent]
 
                 logger.info(f"[SCHED_RUNNER] Delivering scheduled blast '{bc_id}' ({category}, media={media_type or 'text'}, btns={len(buttons_data)}) to {len(target_uids)} users via Bot 1...")
 
@@ -259,10 +269,11 @@ async def scheduled_broadcast_runner():
                     logger.warning(f"[SCHED_RUNNER] Owner trigger notice failed: {_trigger_err}")
                     trigger_msg = None
 
-                sent = 0
-                failed = 0
-                sent_logs = []
+                sent = len(already_sent)
+                failed = int(doc.get("failed_count") or 0) if resumed else 0
+                sent_logs = prior_logs
                 fail_reasons: dict = {}   # {reason_str: count} for owner report
+                _since_checkpoint = 0
 
                 # ── Deliver to each user ─────────────────────────────────────
                 for uid in target_uids:
@@ -293,12 +304,19 @@ async def scheduled_broadcast_runner():
                         else:
                             reason = str(_ex)[:60]
                         fail_reasons[reason] = fail_reasons.get(reason, 0) + 1
-                    # Rate limit guard: pause every 25 users
-                    if (sent + failed) % 25 == 0:
-                        await asyncio.sleep(0.5)
+                    # Checkpoint every 25 users: progress survives a crash, heartbeat keeps the claim
+                    _since_checkpoint += 1
+                    if _since_checkpoint >= 25:
+                        _since_checkpoint = 0
+                        col_broadcasts.update_one(
+                            {"_id": doc_id},
+                            {"$set": {"sent_logs": sent_logs, "sent_count": sent, "failed_count": failed,
+                                      "sending_heartbeat": now_local()}}
+                        )
+                        await asyncio.sleep(0.5)  # rate-limit guard
 
                 finish_time = now_local()
-                total_attempted = len(target_uids)
+                total_attempted = sent + failed
                 d_rate = round((sent / total_attempted * 100), 1) if total_attempted > 0 else 0.0
 
                 # ── Update DB with final delivery stats ──────────────────────
@@ -313,6 +331,8 @@ async def scheduled_broadcast_runner():
                             "total_attempted": total_attempted,
                             "delivery_rate": d_rate,
                             "sent_logs": sent_logs,
+                            # Same shape as immediate broadcasts, so EDIT / DELETE work on these too
+                            "message_ids": {str(lg["user_id"]): lg["msg_id"] for lg in sent_logs if lg.get("msg_id")},
                             "sent_at": finish_time,
                             "sent_at_formatted": format_datetime(finish_time),
                             "completed_at": finish_time
@@ -429,6 +449,10 @@ async def main():
     ban_gate = Bot2BanBlockMiddleware()
     dp.message.middleware(ban_gate)
     dp.callback_query.middleware(ban_gate)
+    # Per-feature permission enforcement (menus hid buttons, but typed commands bypassed it)
+    perm_gate = Bot2PermissionGateMiddleware()
+    dp.message.middleware(perm_gate)
+    dp.callback_query.middleware(perm_gate)
     register_all_handlers(dp)
     dp.errors.register(bot2_global_error_handler)
     print("🏥 Auto-healer + BanGateMiddleware (message + callback) + 11 domain routers registered")
@@ -486,31 +510,6 @@ async def main():
                 ),
             )
 
-        if monthly_export_scheduler:
-            _spawn(
-                "monthly_export_bot2",
-                monthly_export_scheduler(
-                    bot_instance=bot,
-                    bot_name="bot2",
-                    owner_id=OWNER_ID,
-                    mongo_uri=MONGO_URI,
-                    db_name=MONGO_DB_NAME,
-                    backup_mongo_uri=BACKUP_MONGO_URI,
-                    backup_db_name=BACKUP_MONGO_DB_NAME,
-                ),
-            )
-            _spawn(
-                "monthly_export_bot1",
-                monthly_export_scheduler(
-                    bot_instance=bot,
-                    bot_name="bot1",
-                    owner_id=OWNER_ID,
-                    mongo_uri=MONGO_URI,
-                    db_name=MONGO_DB_NAME,
-                    backup_mongo_uri=BACKUP_MONGO_URI,
-                    backup_db_name=BACKUP_MONGO_DB_NAME,
-                ),
-            )
         print(f"✅ {len(bg_tasks)} background tasks started: {[n for n, _ in bg_tasks]}")
 
         # ⚠️ Old 12h / monthly schedulers deprecated — replaced above
@@ -532,7 +531,7 @@ async def main():
                 f"📊 Daily Reports: ✅ 8:40 AM &amp; 8:40 PM\n"
                 f"💾 State Persistence: ✅ Active\n"
                 f"🧹 Auto-Cleanup: ✅ 3 AM daily\n"
-                f"💿 Auto-Backup: ✅ Daily 23:59 UTC + Weekly Sunday → Backup Cluster\n"
+                f"💿 Auto-Backup: ✅ Bot 1 + Bot 2 daily 23:59 UTC → Backup Cluster (weekly summary; failures alerted instantly)\n"
                 f"🩺 Backup Cluster Monitor: ✅ Every 6h (alerts on failure/storage)\n"
                 f"☁️ GDrive Token: ✅ Validated at startup\n"
                 f"🔄 Restore UI: ✅ Live (💾 BACKUP → 🔄 RESTORE DATA)\n"
@@ -558,10 +557,7 @@ async def main():
                 {"$set": {"status": "sent"}}
             )
             normalize_scheduled_broadcast_ids()
-            col_broadcasts.update_many(
-                {"status": "sending", "is_scheduled": True, "send_at": {"$exists": True}},
-                {"$set": {"status": "scheduled"}}
-            )
+            # (No reset of 'sending' here: the runner resumes stale sends without duplicates.)
 
             due_pending = col_broadcasts.count_documents(
                 {"is_scheduled": True, "status": "scheduled", "send_at": {"$lte": now_local()}}
@@ -580,7 +576,7 @@ async def main():
         if _WEBHOOK_URL:
             # ── WEBHOOK MODE (production) ───────────────────────────────────
             print("🔄 Starting in WEBHOOK mode...")
-            await bot.delete_webhook(drop_pending_updates=True)
+            # set_webhook replaces the old one; pending admin taps during a redeploy are kept
             await bot.set_webhook(_WEBHOOK_URL, secret_token=WEBHOOK_SECRET_TOKEN)
             print(f"✅ Webhook set: {_WEBHOOK_URL} (secret-token authenticated)")
             # Webhook handler registered in start_health_server_bot2()
@@ -623,14 +619,14 @@ async def main():
 
             await bot.send_message(
                 MASTER_ADMIN_ID,
-                f"🛑 **BOT 2 SHUTDOWN**\n\n"
-                f"**Uptime:** {h}h {m}m\n"
-                f"**Errors Caught:** {bot2_health['errors_caught']}\n"
-                f"**Auto-Healed:** {bot2_health['auto_healed']}\n"
-                f"**Alerts Sent:** {bot2_health['owner_notified']}\n\n"
-                f"**Shutdown:** {now_local().strftime('%B %d, %Y — %I:%M:%S %p')}\n\n"
-                f"_State saved. Bot will resume when restarted._",
-                parse_mode="Markdown"
+                f"🛑 <b>BOT 2 SHUTDOWN</b>\n\n"
+                f"<b>Uptime:</b> {h}h {m}m\n"
+                f"<b>Errors Caught:</b> {bot2_health['errors_caught']}\n"
+                f"<b>Auto-Healed:</b> {bot2_health['auto_healed']}\n"
+                f"<b>Alerts Sent:</b> {bot2_health['owner_notified']}\n\n"
+                f"<b>Shutdown:</b> {now_local().strftime('%B %d, %Y — %I:%M:%S %p')}\n\n"
+                f"<i>State saved. Bot will resume when restarted.</i>",
+                parse_mode="HTML"
             )
         except Exception:
             pass

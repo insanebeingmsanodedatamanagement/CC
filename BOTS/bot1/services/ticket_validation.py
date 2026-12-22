@@ -91,33 +91,33 @@ _THREATS = {
     "i will hurt", "gonna hurt", "going to hurt",
     "beat you up", "beat your ass",
     "shoot you", "stab you", "i will stab",
-    "bomb", "bombing", "blow up", "blowing up",
-    "die", "you should die", "hope you die",
-    "suicide", "hang yourself", "slit your wrists",
-    "murder", "murdering", "gonna murder",
-    "attack you", "come for you", "find you",
+    
+    "you should die", "hope you die",
+    "hang yourself", "slit your wrists",
+    "gonna murder",
+    "attack you", 
     "i know where you live", "dox you", "doxxed",
-    "ddos", "hack you", "hacking you",
+    "hack you", "hacking you",
 }
 
 
 _SCAM_PATTERNS = {
     "free money", "free cash", "free bitcoin", "free crypto",
-    "click here", "click this link", "click the link",
+    
     "bit.ly", "tinyurl", "shorturl", "is.gd", "t.co/",
     "get rich", "get rich quick", "earn money fast",
-    "make money fast", "make $", "make dollars",
+    "make money fast", 
     "investment opportunity", "guaranteed profit", "guaranteed returns",
     "binary options", "forex signals", "crypto signals",
     "send me money", "send me btc", "send bitcoin",
     "wire transfer", "western union", "moneygram",
     "nigerian prince", "lottery winner", "you've won",
     "claim your prize", "congratulations you won",
-    "account suspended", "verify your account now",
-    "your account will be deleted",
-    "whatsapp me", "telegram me at", "contact me on",
-    "100% safe", "100% legit", "zero risk",
-    "passive income", "work from home earn",
+    
+    
+    
+    
+    
     "mlm", "pyramid scheme", "ponzi",
     "cheap followers", "buy followers", "buy likes",
 }
@@ -198,9 +198,11 @@ def contains_profanity(text: str) -> tuple[bool, list[str]]:
         term_lower = term.lower()
         term_norm  = _normalize(term)
 
-        # Multi-word phrases: substring match (no word boundary needed)
+        # Multi-word phrases: word-boundary match on the original text, so a phrase
+        # never fires inside longer words ("kill you" ⊄ "skill your").
         if " " in term_lower:
-            if term_lower in original_lower or term_norm in normalized:
+            pattern_phrase = r'(?<![a-z])' + re.escape(term_lower) + r'(?![a-z])'
+            if re.search(pattern_phrase, original_lower):
                 found.append(term)
             continue
 
@@ -288,7 +290,7 @@ def is_spam_or_gibberish(text: str) -> tuple[bool, str]:
         for w in long_words:
             w_alpha = re.sub(r'[^a-z]', '', w.lower())
             if len(w_alpha) > 6:
-                vowels = sum(1 for c in w_alpha if c in 'aeiou')
+                vowels = sum(1 for c in w_alpha if c in 'aeiouy')
                 if vowels == 0:
                     return (True, f"Gibberish word detected: '{w}'")
 
@@ -485,9 +487,11 @@ def _detect_nsfw_caption_terms(text: str) -> list[str]:
         "sex", "sexual", "explicit", "blowjob", "handjob", "hentai", "onlyfans",
         "boobs", "breasts", "nipples", "dick", "cock", "pussy", "cum", "sexting",
     }
+    lowered = text.lower()
     found = []
     for term in nsfw_terms:
-        if _normalize(term) in normalized:
+        _pat = r'(?<![a-z])' + re.escape(term) + r'(?![a-z])'
+        if re.search(_pat, lowered) or re.search(_pat, normalized):
             found.append(term)
     # Deduplicate in insertion order
     dedup = []

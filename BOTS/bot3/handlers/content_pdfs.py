@@ -12,10 +12,11 @@ from aiogram.types import ReplyKeyboardRemove
 from bson.objectid import ObjectId
 import os
 import re
+from datetime import datetime, timedelta
 
 from bot3.config import ADMIN_PASSWORD, BOT_USERNAME, MASTER_ADMIN_ID, _admin_authenticated, _html_escape, bot, logger, now_local, safe_format_date
 from bot3.database import col_admins, col_ig_content, col_pdfs, db
-from bot3.services.core_services import AdminAuthStates, AdminManagementStates, AffiliateDeleteStates, AffiliateStates, IGDeleteStates, IGEditStates, IGLinkStates, IGListStates, IGStates, MSACodeDeleteStates, MSACodeEditStates, MSACodeStates, PDFStates, YTDeleteStates, YTEditStates, YTStates, attempt_db_recovery, check_authorization, check_spam_and_ban, ensure_ig_cc_code, ensure_pdf_codes, ensure_pdf_msa_code, generate_unique_msa_code, get_add_menu, get_admin_config_menu, get_affiliate_menu, get_cancel_keyboard, get_code_menu, get_home_yt_code, get_ig_menu, get_links_menu, get_main_menu, get_next_cc_code, get_next_pdf_index, get_pdf_menu, get_yt_menu, is_admin, is_banned, is_ig_name_duplicate, is_msa_code_duplicate, log_unauthorized_access, log_user_action, parse_multi_selection_tokens, reindex_all_ig_cc, reindex_all_pdfs, send_ig_list_view, send_pdf_list_view, validate_msa_code
+from bot3.services.core_services import AdminAuthStates, AdminManagementStates, AffiliateDeleteStates, AffiliateStates, IGDeleteStates, IGEditStates, IGLinkStates, IGListStates, IGStates, MSACodeDeleteStates, MSACodeEditStates, MSACodeStates, PDFStates, ScheduleStates, YTDeleteStates, YTEditStates, YTStates, attempt_db_recovery, check_authorization, check_spam_and_ban, ensure_ig_cc_code, ensure_pdf_codes, ensure_pdf_msa_code, generate_unique_msa_code, get_add_menu, get_admin_config_menu, get_affiliate_menu, get_cancel_keyboard, get_code_menu, get_home_yt_code, get_ig_menu, get_links_menu, get_main_menu, get_next_cc_code, get_next_pdf_index, get_pdf_menu, get_schedule_menu, get_yt_menu, is_admin, is_banned, is_ig_name_duplicate, is_msa_code_duplicate, log_unauthorized_access, log_user_action, parse_multi_selection_tokens, reindex_all_ig_cc, reindex_all_pdfs, send_ig_list_view, send_pdf_list_view, validate_msa_code
 
 router = Router(name="bot3_content_pdfs")
 
@@ -974,11 +975,15 @@ async def process_delete_confirm(message: types.Message, state: FSMContext):
 
 @router.message(F.text == "💸 AFFILIATE")
 async def affiliate_menu_handler(message: types.Message):
+    if not await check_authorization(message, "affiliate_menu_handler", "can_add"):
+        return
     await message.answer("💸 <b>AFFILIATE MANAGEMENT</b>", reply_markup=get_affiliate_menu(), parse_mode="HTML")
 
 
 @router.message(F.text == "➕ ADD AFFILIATE")
 async def start_add_affiliate(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "start_add_affiliate", "can_add"):
+        return
     await state.set_state(AffiliateStates.waiting_for_pdf_selection)
     # Mode ensures we only show PDFs WITHOUT links
     await state.update_data(selection_mode="affiliate_add_select")
@@ -987,6 +992,8 @@ async def start_add_affiliate(message: types.Message, state: FSMContext):
 
 @router.message(F.text == "✏️ EDIT AFFILIATE")
 async def start_edit_affiliate(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "start_edit_affiliate", "can_add"):
+        return
     await state.set_state(AffiliateStates.waiting_for_pdf_selection)
     # Mode ensures we only show PDFs WITH links
     await state.update_data(selection_mode="affiliate_edit_select")
@@ -1863,6 +1870,8 @@ async def process_yt_edit_value(message: types.Message, state: FSMContext):
 
 @router.message(F.text == "🗑️ DELETE YT LINK")
 async def start_delete_yt(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "start_delete_yt", "can_add"):
+        return
     await state.set_state(YTDeleteStates.waiting_for_selection)
     await send_pdf_list_view(message, page=0, mode="yt_delete")
 
@@ -1990,6 +1999,8 @@ async def process_yt_delete_confirm(message: types.Message, state: FSMContext):
 
 @router.message(F.text == "📋 LIST YT LINK")
 async def list_yt_handler(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "list_yt_handler", "can_list"):
+        return
     await state.set_state(YTStates.viewing_list)
     await send_pdf_list_view(message, page=0, mode="list_yt")
 
@@ -2822,3 +2833,206 @@ async def back_to_ig_menu(message: types.Message, state: FSMContext):
     await state.clear()
     await message.answer("📸 <b>IG MANAGEMENT</b>", reply_markup=get_ig_menu(), parse_mode="HTML")
 
+
+# ==========================================
+# ⏰ SCHEDULED CONTENT DROPS
+# A scheduled PDF / IG item is hidden from every Bot 1 lookup (search, IG/YT start links,
+# IGCC links, vault-join reward picks) until `content_drop_scheduler` releases it at go_live_at.
+# ==========================================
+_SCHEDULE_MAX_DAYS = 365
+_SCHEDULE_TIME_HELP = (
+    "Send the <b>go-live time</b> (your local bot time):\n"
+    "• <code>2026-12-31 18:00</code>\n"
+    "• <code>31-12-2026 6:00 PM</code>\n"
+    "• or relative: <code>+30m</code>, <code>+6h</code>, <code>+2d</code>"
+)
+
+
+def parse_go_live_time(text: str, now: datetime):
+    """Parse an admin-entered go-live time. Returns a naive local datetime, or None if unreadable."""
+    t = " ".join((text or "").strip().split())
+    m = re.fullmatch(r"\+\s*(\d{1,4})\s*([mhdMHD])", t)
+    if m:
+        n, unit = int(m.group(1)), m.group(2).lower()
+        delta = {"m": timedelta(minutes=n), "h": timedelta(hours=n), "d": timedelta(days=n)}[unit]
+        return (now + delta).replace(second=0, microsecond=0)
+    for fmt in ("%Y-%m-%d %H:%M", "%d-%m-%Y %H:%M", "%d/%m/%Y %H:%M",
+                "%Y-%m-%d %I:%M %p", "%d-%m-%Y %I:%M %p", "%d/%m/%Y %I:%M %p"):
+        try:
+            return datetime.strptime(t, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _scheduled_items() -> list:
+    """All scheduled (not yet live) PDFs + IG items, soonest first."""
+    items = []
+    for d in col_pdfs.find({"is_scheduled": True}, {"name": 1, "msa_code": 1, "index": 1, "go_live_at": 1}):
+        items.append(("pdf", d, f"📄 {d.get('name', 'PDF')} ({d.get('msa_code') or 'PDF#' + str(d.get('index'))})"))
+    for d in col_ig_content.find({"is_scheduled": True}, {"name": 1, "cc_code": 1, "go_live_at": 1}):
+        items.append(("ig", d, f"📸 {d.get('name', 'IG')} ({d.get('cc_code', '?')})"))
+    items.sort(key=lambda x: x[1].get("go_live_at") or datetime.max)
+    return items
+
+
+@router.message(F.text == "⏰ SCHEDULED DROPS")
+async def schedule_menu_handler(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "Scheduled Drops", "can_add"):
+        return
+    await state.clear()
+    count = len(_scheduled_items())
+    await message.answer(
+        "⏰ <b>SCHEDULED CONTENT DROPS</b>\n────────────────────\n"
+        "Schedule a PDF or IG item to go live later. Until then it is <b>hidden in Bot 1</b> "
+        "(search, links and rewards). It is released automatically within a minute of its time, "
+        "and you get a DM when it goes live.\n\n"
+        f"📋 Currently scheduled: <b>{count}</b>",
+        reply_markup=get_schedule_menu(), parse_mode="HTML",
+    )
+
+
+@router.message(F.text == "⏰ SCHEDULE PDF")
+async def schedule_pdf_start(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "Schedule PDF", "can_add"):
+        return
+    await state.set_state(ScheduleStates.waiting_for_pdf)
+    await message.answer(
+        "⏰ <b>SCHEDULE PDF</b>\n\nSend the PDF <b>index number</b> or <b>MSA code</b>.",
+        reply_markup=get_cancel_keyboard(), parse_mode="HTML",
+    )
+
+
+@router.message(F.text == "⏰ SCHEDULE IG")
+async def schedule_ig_start(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "Schedule IG", "can_add"):
+        return
+    await state.set_state(ScheduleStates.waiting_for_ig)
+    await message.answer(
+        "⏰ <b>SCHEDULE IG CONTENT</b>\n\nSend the IG <b>CC code</b> (e.g. <code>CC5</code>) or its number.",
+        reply_markup=get_cancel_keyboard(), parse_mode="HTML",
+    )
+
+
+@router.message(ScheduleStates.waiting_for_pdf, ~F.text.startswith("/"))
+async def schedule_pdf_pick(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "Schedule PDF", "can_add"):
+        return
+    q = (message.text or "").strip()
+    if q == "❌ CANCEL":
+        await state.clear()
+        return await message.answer("❌ Cancelled.", reply_markup=get_schedule_menu())
+    doc = col_pdfs.find_one({"index": int(q)}) if q.isdigit() else None
+    if not doc:
+        doc = col_pdfs.find_one({"msa_code": {"$regex": f"^{re.escape(q)}$", "$options": "i"}})
+    if not doc:
+        return await message.answer("❌ No PDF with that index or MSA code. Try again or tap ❌ CANCEL.",
+                                    reply_markup=get_cancel_keyboard())
+    label = f"📄 {doc.get('name', 'PDF')} ({doc.get('msa_code') or 'PDF#' + str(doc.get('index'))})"
+    await state.update_data(sched_kind="pdf", sched_oid=str(doc["_id"]), sched_label=label)
+    await state.set_state(ScheduleStates.waiting_for_time)
+    await message.answer(f"<b>{_html.escape(label)}</b>\n\n{_SCHEDULE_TIME_HELP}",
+                         reply_markup=get_cancel_keyboard(), parse_mode="HTML")
+
+
+@router.message(ScheduleStates.waiting_for_ig, ~F.text.startswith("/"))
+async def schedule_ig_pick(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "Schedule IG", "can_add"):
+        return
+    q = (message.text or "").strip()
+    if q == "❌ CANCEL":
+        await state.clear()
+        return await message.answer("❌ Cancelled.", reply_markup=get_schedule_menu())
+    doc = col_ig_content.find_one({"cc_number": int(q)}) if q.isdigit() else None
+    if not doc:
+        doc = col_ig_content.find_one({"cc_code": {"$regex": f"^{re.escape(q)}$", "$options": "i"}})
+    if not doc:
+        return await message.answer("❌ No IG content with that CC code. Try again or tap ❌ CANCEL.",
+                                    reply_markup=get_cancel_keyboard())
+    label = f"📸 {doc.get('name', 'IG')} ({doc.get('cc_code', '?')})"
+    await state.update_data(sched_kind="ig", sched_oid=str(doc["_id"]), sched_label=label)
+    await state.set_state(ScheduleStates.waiting_for_time)
+    await message.answer(f"<b>{_html.escape(label)}</b>\n\n{_SCHEDULE_TIME_HELP}",
+                         reply_markup=get_cancel_keyboard(), parse_mode="HTML")
+
+
+@router.message(ScheduleStates.waiting_for_time, ~F.text.startswith("/"))
+async def schedule_set_time(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "Schedule Drop", "can_add"):
+        return
+    if (message.text or "").strip() == "❌ CANCEL":
+        await state.clear()
+        return await message.answer("❌ Cancelled.", reply_markup=get_schedule_menu())
+    now = now_local()
+    go_live = parse_go_live_time(message.text, now)
+    if not go_live:
+        return await message.answer(f"⚠️ I couldn't read that time.\n\n{_SCHEDULE_TIME_HELP}",
+                                    reply_markup=get_cancel_keyboard(), parse_mode="HTML")
+    if go_live <= now + timedelta(minutes=1):
+        return await message.answer("⚠️ That time is in the past (or under a minute away). Send a future time.",
+                                    reply_markup=get_cancel_keyboard())
+    if go_live > now + timedelta(days=_SCHEDULE_MAX_DAYS):
+        return await message.answer(f"⚠️ Schedule at most {_SCHEDULE_MAX_DAYS} days ahead.",
+                                    reply_markup=get_cancel_keyboard())
+    data = await state.get_data()
+    col = col_pdfs if data.get("sched_kind") == "pdf" else col_ig_content
+    res = col.update_one(
+        {"_id": ObjectId(data["sched_oid"])},
+        {"$set": {"is_scheduled": True, "go_live_at": go_live,
+                  "scheduled_by": message.from_user.id, "scheduled_at": now},
+         "$unset": {"released_at": ""}},
+    )
+    await state.clear()
+    if res.matched_count == 0:
+        return await message.answer("❌ That item no longer exists.", reply_markup=get_schedule_menu())
+    log_user_action(message.from_user, "SCHEDULE_DROP", f"{data.get('sched_label')} → {go_live:%Y-%m-%d %H:%M}")
+    await message.answer(
+        f"✅ <b>Scheduled!</b>\n\n<b>{_html.escape(data.get('sched_label', ''))}</b>\n"
+        f"🚀 Goes live: <b>{go_live:%a, %d %b %Y  %I:%M %p}</b>\n\n"
+        "It is hidden in Bot 1 until then. Use 📋 VIEW SCHEDULED to release it early.",
+        reply_markup=get_schedule_menu(), parse_mode="HTML",
+    )
+
+
+@router.message(F.text == "📋 VIEW SCHEDULED")
+async def schedule_view(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "View Scheduled", "can_add"):
+        return
+    items = _scheduled_items()
+    if not items:
+        await state.clear()
+        return await message.answer("📭 Nothing is scheduled right now.", reply_markup=get_schedule_menu())
+    lines = ["⏰ <b>SCHEDULED DROPS</b>\n────────────────────"]
+    for i, (_kind, doc, label) in enumerate(items, 1):
+        when = doc.get("go_live_at")
+        when_s = when.strftime("%d %b %Y  %I:%M %p") if hasattr(when, "strftime") else "—"
+        lines.append(f"<b>{i}.</b> {_html.escape(label)}\n    🚀 {when_s}")
+    lines.append("\n👉 Type a number to <b>release it now</b>, or tap ❌ CANCEL.")
+    await state.update_data(sched_list=[[k, str(d["_id"])] for k, d, _ in items])
+    await state.set_state(ScheduleStates.release_select)
+    await message.answer("\n".join(lines), reply_markup=get_cancel_keyboard(), parse_mode="HTML")
+
+
+@router.message(ScheduleStates.release_select, ~F.text.startswith("/"))
+async def schedule_release_now(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "Release Scheduled", "can_add"):
+        return
+    q = (message.text or "").strip()
+    if q == "❌ CANCEL":
+        await state.clear()
+        return await message.answer("⬅️ Back to Scheduled Drops.", reply_markup=get_schedule_menu())
+    data = await state.get_data()
+    lst = data.get("sched_list", [])
+    if not q.isdigit() or not (1 <= int(q) <= len(lst)):
+        return await message.answer("⚠️ Type a number from the list, or tap ❌ CANCEL.", reply_markup=get_cancel_keyboard())
+    kind, oid = lst[int(q) - 1]
+    col = col_pdfs if kind == "pdf" else col_ig_content
+    res = col.update_one(
+        {"_id": ObjectId(oid), "is_scheduled": True},
+        {"$set": {"is_scheduled": False, "active": True, "released_at": now_local()}},
+    )
+    await state.clear()
+    if res.modified_count == 0:
+        return await message.answer("ℹ️ That item was already released.", reply_markup=get_schedule_menu())
+    log_user_action(message.from_user, "RELEASE_DROP", f"{kind}:{oid}")
+    await message.answer("🚀 <b>Released!</b> It is now live in Bot 1.", reply_markup=get_schedule_menu(), parse_mode="HTML")

@@ -142,22 +142,26 @@ async def check_and_fire_milestone(new_user_id: int, new_user_name: str) -> None
     Dedup: tracks fired milestones in bot1_settings so they never fire twice.
     """
     try:
-        total = col_user_verification.count_documents({})
+        from bot1.schedulers.engagement import is_quiet_hours
+        if is_quiet_hours():
+            return  # don't broadcast to every member at night; the next daytime delivery re-checks
+        # Metadata count: O(1). This runs on every content delivery — a full count was O(users).
+        total = col_user_verification.estimated_document_count()
         for milestone in _GROWTH_MILESTONES:
             if total < milestone:
                 break  # Milestones are sorted ascending — stop at first unmet
             if total >= milestone:
                 # Check if this milestone was already broadcast
                 key = f"milestone_broadcast_{milestone}"
-                fired = col_bot1_settings.find_one({"setting": key})
-                if fired:
-                    continue  # Already broadcast
-                # Mark immediately (before sending — prevents duplicate on restart)
-                col_bot1_settings.update_one(
+                # Atomic claim: only the call that INSERTS the marker broadcasts. A
+                # find-then-mark let two concurrent deliveries both blast every member.
+                _claim = col_bot1_settings.update_one(
                     {"setting": key},
-                    {"$set": {"setting": key, "fired_at": now_local(), "total_at_fire": total}},
+                    {"$setOnInsert": {"setting": key, "fired_at": now_local(), "total_at_fire": total}},
                     upsert=True
                 )
+                if _claim.upserted_id is None:
+                    continue  # Already broadcast
                 vault_count = await get_vault_member_count_async()
                 msg = (
                     f"🎉 *A moment worth marking.*\n\n"
@@ -172,11 +176,14 @@ async def check_and_fire_milestone(new_user_id: int, new_user_name: str) -> None
                 )
                 # Broadcast to all vault members (batch, no await inside list)
                 members = list(col_user_verification.find(
-                    {"vault_joined": True},
+                    {"vault_joined": True, "bot_unreachable": {"$ne": True}},
                     {"user_id": 1}
                 ))
                 sent = 0
+                from bot1.services.audience import is_banned
                 for doc in members:
+                    if is_banned(doc["user_id"]):
+                        continue
                     try:
                         from aiogram.enums import ParseMode
                         await bot.send_message(doc["user_id"], msg, parse_mode=ParseMode.MARKDOWN)
@@ -223,9 +230,9 @@ async def deliver_vault_join_reward(user_id: int, user_name: str) -> None:
     SMART PICKING LOGIC:
     - IGCC source  → sort all IGCC items by cc_code ascending (older = lower),
                      exclude the one they already got, pick from the LOWER half (2x weight)
-    - IG/YT source → extract PDF index from grace_item_code (e.g. "PF7" → 7),
+    - IG/YT source → extract PDF index from entry_item_code (e.g. "7"),
                      query col_pdfs where index < 7, prefer even lower (older) ones
-    - YTCODE       → same: grace_item_code = str(pdf.index), pick PDFs with lower index
+    - YTCODE       → same: entry_item_code = str(pdf.index), pick PDFs with lower index
     - Fallback     → pick any random PDF if no specific item tracked
 
     One-time only: vault_join_reward_sent flag prevents re-delivery on vault rejoin.
@@ -236,7 +243,7 @@ async def deliver_vault_join_reward(user_id: int, user_name: str) -> None:
         # Only fetch what we need. vault_join_reward_sent = content delivery flag.
         doc = col_user_verification.find_one(
             {"user_id": user_id},
-            {"grace_consumed_via": 1, "grace_item_code": 1,
+            {"initial_source": 1, "entry_item_source": 1, "entry_item_code": 1,
              "first_name": 1, "vault_join_reward_sent": 1, "vault_join_bonus_given": 1}
         )
         if not doc:
@@ -244,8 +251,9 @@ async def deliver_vault_join_reward(user_id: int, user_name: str) -> None:
 
         has_received_content = doc.get("vault_join_reward_sent")
         has_received_bonus   = doc.get("vault_join_bonus_given")
-        source_via           = (doc.get("grace_consumed_via") or "").upper()
-        raw_code             = (doc.get("grace_item_code")   or "")
+        # What brought them in: first-touch source + first content item they clicked
+        source_via           = (doc.get("entry_item_source") or doc.get("initial_source") or "").upper()
+        raw_code             = (doc.get("entry_item_code")   or "")
         name                 = doc.get("first_name") or user_name or "there"
 
         # ── STEP 1: Award 30-credit vault join bonus — ALWAYS, regardless of content ──
@@ -254,12 +262,14 @@ async def deliver_vault_join_reward(user_id: int, user_name: str) -> None:
             try:
                 _vj_settings = get_economy_settings()
                 _vj_pts      = _vj_settings.get("vault_join_bonus", 0)
-                if _vj_pts > 0:
+                # Atomically CLAIM the one-time flag before paying: two concurrent join
+                # events (join/rejoin bursts) can no longer both award the bonus.
+                _claimed = _vj_pts > 0 and col_user_verification.update_one(
+                    {"user_id": user_id, "vault_join_bonus_given": {"$ne": True}},
+                    {"$set": {"vault_join_bonus_given": True}}
+                ).modified_count == 1
+                if _claimed:
                     _vj_bal = _award_msa_credits(user_id, _vj_pts, "Vault join bonus")
-                    col_user_verification.update_one(
-                        {"user_id": user_id},
-                        {"$set": {"vault_join_bonus_given": True}}
-                    )
                     try:
                         _vj_next = col_store_items.find_one(
                             {"active": True, "cost": {"$gt": _vj_bal}},
@@ -312,11 +322,12 @@ async def deliver_vault_join_reward(user_id: int, user_name: str) -> None:
         if has_received_content:
             return  # Already gave content, done.
 
-        # Mark content as sent BEFORE sending (crash-safe)
-        col_user_verification.update_one(
-            {"user_id": user_id},
+        # Atomically claim content delivery BEFORE sending (crash-safe + race-safe)
+        if col_user_verification.update_one(
+            {"user_id": user_id, "vault_join_reward_sent": {"$ne": True}},
             {"$set": {"vault_join_reward_sent": True}}
-        )
+        ).modified_count == 0:
+            return  # A concurrent call already claimed delivery
 
         vault_count  = await get_vault_member_count_async()
 
@@ -329,7 +340,7 @@ async def deliver_vault_join_reward(user_id: int, user_name: str) -> None:
             exclude_code = raw_code.upper()
             # Get ALL IGCC items sorted alphanumerically (CC1 < CC2 < CC10 etc)
             all_igcc = list(col_ig_content.find(
-                {},
+                {"is_scheduled": {"$ne": True}},  # never reward unreleased (scheduled) content
                 {"cc_code": 1, "name": 1, "affiliate_link": 1, "_id": 0}
             ))
             # Sort by numeric part of cc_code if possible, else alphabetically
@@ -356,8 +367,8 @@ async def deliver_vault_join_reward(user_id: int, user_name: str) -> None:
 
         # ── IG / YT / YTCODE SOURCE ────────────────────────────────────────────
         # User came via PF7 or index=5 → pick PDFs with LOWER index only
-        elif source_via in ("IG", "YT", "YTCODE", "UNKNOWN_SEARCH"):
-            # Extract numeric index from grace_item_code
+        elif source_via in ("IG", "YT", "YTCODE", "UNKNOWN"):
+            # Extract numeric PDF index from entry_item_code
             # IG/YT stores "PF7" → 7  |  YTCODE stores "5" directly
             m = re.search(r"(\d+)", raw_code)
             consumed_index = int(m.group(1)) if m else None
@@ -365,12 +376,13 @@ async def deliver_vault_join_reward(user_id: int, user_name: str) -> None:
             if consumed_index is not None and consumed_index > 1:
                 # Only pick PDFs with STRICTLY LOWER index
                 all_pdfs = list(col_pdfs.find(
-                    {"index": {"$lt": consumed_index}},
+                    {"index": {"$lt": consumed_index}, "is_scheduled": {"$ne": True}},
                     {"index": 1, "link": 1, "affiliate_link": 1, "_id": 0}
                 ).sort("index", 1))
             else:
                 # consumed_index is 1 or unknown — pick any other PDF
                 filter_q = {"index": {"$ne": consumed_index}} if consumed_index else {}
+                filter_q["is_scheduled"] = {"$ne": True}  # never reward unreleased content
                 all_pdfs = list(col_pdfs.find(
                     filter_q,
                     {"index": 1, "link": 1, "affiliate_link": 1, "_id": 0}

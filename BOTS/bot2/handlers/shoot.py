@@ -10,7 +10,7 @@ from datetime import datetime
 from datetime import timedelta
 import asyncio
 
-from bot2.config import bot, bot_1, logger, now_local
+from bot2.config import MASTER_ADMIN_ID, OWNER_ID, bot, bot_1, logger, now_local, safe_format_date
 from bot2.database import col_admins, col_banned_users, col_msa_ids, col_permanently_banned_msa, col_referrals, col_reviews, col_support_tickets, col_suspended_features, col_user_tracking, col_user_verification, db
 from bot2.services.core_services import ShootStates, _esc_md, has_permission, log_action
 
@@ -276,18 +276,22 @@ async def process_ban_id(message: types.Message, state: FSMContext):
             return
         
         user_id = user_doc.get("user_id")
+        if user_id in (MASTER_ADMIN_ID, OWNER_ID, message.from_user.id):
+            await loading_msg.delete()
+            await message.answer("⛔ You can't ban the owner, the master admin, or yourself.")
+            return
         msa_id = user_doc.get("msa_id", "N/A")
         first_name = user_doc.get("first_name", "Unknown")
         username = user_doc.get("username", "N/A")
         
         # Check if already banned
-        is_banned = col_banned_users.find_one({"user_id": user_id})
+        is_banned = col_banned_users.find_one({"user_id": user_id, "scope": {"$ne": "bot2"}})
         if is_banned:
             await loading_msg.delete()
             await message.answer(
                 f"⚠️ **ALREADY BANNED**\n\n"
                 f"User {first_name} (`{msa_id}`) is already banned.\n\n"
-                f"Banned on: {is_banned.get('banned_at', now_local()).strftime('%b %d, %Y at %I:%M:%S %p')}",
+                f"Banned on: {safe_format_date(is_banned.get('banned_at'), '%b %d, %Y at %I:%M:%S %p', 'Unknown')}",
                 parse_mode="Markdown"
             )
             return
@@ -365,7 +369,8 @@ async def process_ban_confirm(message: types.Message, state: FSMContext):
                 col_admins.delete_one({"user_id": user_id})
 
             # Add to banned_users collection
-            col_banned_users.insert_one({
+            # Upsert: one ban record per user (insert crashed if a Bot-2-gate record existed)
+            col_banned_users.update_one({"user_id": user_id}, {"$set": {
                 "user_id": user_id,
                 "msa_id": msa_id,
                 "first_name": first_name,
@@ -373,8 +378,9 @@ async def process_ban_confirm(message: types.Message, state: FSMContext):
                 "banned_at": now_local(),
                 "banned_by": message.from_user.id,
                 "reason": "Admin action — Permanent ban",
-                "ban_type": "permanent"
-            })
+                "ban_type": "permanent",
+                "scope": "all",
+            }, "$unset": {"ban_expires": "", "ban_duration_hours": ""}}, upsert=True)
 
             # ── SOFT-ARCHIVE: preserve all records, just flag them as permanently banned ──
             # We NEVER delete MSA IDs or user data on permanent ban.
@@ -511,19 +517,23 @@ async def process_temp_ban_id(message: types.Message, state: FSMContext):
             return
         
         user_id = user_doc.get("user_id")
+        if user_id in (MASTER_ADMIN_ID, OWNER_ID, message.from_user.id):
+            await loading_msg.delete()
+            await message.answer("⛔ You can't ban the owner, the master admin, or yourself.")
+            return
         msa_id = user_doc.get("msa_id", "N/A")
         first_name = user_doc.get("first_name", "Unknown")
         username = user_doc.get("username", "N/A")
         
         # Check if already banned
-        is_banned = col_banned_users.find_one({"user_id": user_id})
+        is_banned = col_banned_users.find_one({"user_id": user_id, "scope": {"$ne": "bot2"}})
         if is_banned:
             ban_type = "temporary" if is_banned.get('ban_expires') else "permanent"
             await loading_msg.delete()
             await message.answer(
                 f"⚠️ **ALREADY BANNED**\n\n"
                 f"User {first_name} (`{msa_id}`) is already {ban_type} banned.\n\n"
-                f"Banned on: {is_banned.get('banned_at', now_local()).strftime('%b %d, %Y at %I:%M:%S %p')}",
+                f"Banned on: {safe_format_date(is_banned.get('banned_at'), '%b %d, %Y at %I:%M:%S %p', 'Unknown')}",
                 parse_mode="Markdown"
             )
             return
@@ -652,7 +662,7 @@ async def process_temp_ban_confirm(message: types.Message, state: FSMContext):
         
         try:
             # Add to banned_users collection with expiry
-            col_banned_users.insert_one({
+            col_banned_users.update_one({"user_id": user_id}, {"$set": {
                 "user_id": user_id,
                 "msa_id": msa_id,
                 "first_name": first_name,
@@ -661,9 +671,10 @@ async def process_temp_ban_confirm(message: types.Message, state: FSMContext):
                 "banned_by": message.from_user.id,
                 "reason": f"Temporary ban - {ban_duration_text}",
                 "ban_type": "temporary",
+                "scope": "all",
                 "ban_expires": ban_expires,
                 "ban_duration_hours": ban_duration_hours
-            })
+            }}, upsert=True)
             
             # Calculate time remaining for display
             time_diff = ban_expires - now_local()
@@ -1326,6 +1337,10 @@ async def process_delete_id(message: types.Message, state: FSMContext):
             return
         
         user_id = user_doc.get("user_id")
+        if user_id in (MASTER_ADMIN_ID, OWNER_ID, message.from_user.id):
+            await loading_msg.delete()
+            await message.answer("⛔ This action can't target the owner, the master admin, or yourself.")
+            return
         msa_id = user_doc.get("msa_id", "N/A")
         first_name = user_doc.get("first_name", "Unknown")
         
@@ -1465,6 +1480,10 @@ async def process_reset_id(message: types.Message, state: FSMContext):
             return
         
         user_id = user_doc.get("user_id")
+        if user_id in (MASTER_ADMIN_ID, OWNER_ID, message.from_user.id):
+            await loading_msg.delete()
+            await message.answer("⛔ This action can't target the owner, the master admin, or yourself.")
+            return
         msa_id = user_doc.get("msa_id", "N/A")
         first_name = user_doc.get("first_name", "Unknown")
         

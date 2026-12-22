@@ -5,13 +5,15 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramRetryAfter
 import aiohttp
 import asyncio
+import html
 from datetime import timedelta
 
-from bot1.config import CHANNEL_ID, CHANNEL_LINK, INSTAGRAM_LINK, OWNER_ID, YOUTUBE_LINK, _escape_md, bot, logger, make_bot_link, now_local
+from bot1.config import CHANNEL_ID, CHANNEL_LINK, INSTAGRAM_LINK, OWNER_ID, YOUTUBE_LINK, _escape_md, bot, logger, normalize_local_dt, now_local
 from bot1.database import col_broadcasts, col_ig_content, col_msa_ids, col_pdfs, col_referrals, col_user_verification, db
 from bot1.keyboards import get_verification_keyboard
 from bot1.schedulers.engagement import _can_send_auto_msg, _stamp_auto_msg, check_and_fire_behavior_wins, is_quiet_hours
 from bot1.services.content_delivery import _get_rating_social_proof, get_vault_member_count_async
+from bot1.services.audience import is_banned
 from bot1.services.credits import _check_milestone_rewards, _get_msa_credits
 from bot1.services.msa_id import get_user_msa_id
 from bot1.services.referrals import REFERRAL_HOLD_HOURS, _check_and_fire_referral_tier, deliver_referral_reward
@@ -47,6 +49,8 @@ async def instant_onboarding_nudge_scheduler():
                 name = doc.get("first_name") or "there"
                 if not uid:
                     continue
+                if is_banned(uid):
+                    continue  # never message / reward banned users
                 # Mark before send
                 col_user_verification.update_one({"user_id": uid}, {"$set": {"onboarding_instant_sent": True}})
                 try:
@@ -92,6 +96,8 @@ async def onboarding_sequence_scheduler():
     while True:
         try:
             await asyncio.sleep(6 * 3600)
+            if is_quiet_hours():
+                continue  # 24–72h windows are wide; never DM new users at night
             now = now_local()
             vault_count = await get_vault_member_count_async()
 
@@ -114,6 +120,8 @@ async def onboarding_sequence_scheduler():
                 name = doc.get("first_name") or "there"
                 if not uid:
                     continue
+                if is_banned(uid):
+                    continue  # never message / reward banned users
                 # Mark before send
                 col_user_verification.update_one({"user_id": uid}, {"$set": {"onboarding_step": 1}})
                 try:
@@ -160,7 +168,7 @@ async def onboarding_sequence_scheduler():
                         "$gte": now - timedelta(hours=96),
                     }
                 },
-                {"user_id": 1, "first_name": 1, "grace_allowed": 1, "grace_consumed": 1}
+                {"user_id": 1, "first_name": 1}
             ).batch_size(50)
 
 
@@ -169,26 +177,20 @@ async def onboarding_sequence_scheduler():
                 name = doc.get("first_name") or "there"
                 if not uid:
                     continue
-                grace_ready = doc.get("grace_allowed") and not doc.get("grace_consumed")
+                if is_banned(uid):
+                    continue  # never message / reward banned users
                 col_user_verification.update_one({"user_id": uid}, {"$set": {"onboarding_step": 2}})
                 try:
                     from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
                     from aiogram.enums import ParseMode
                     kb = InlineKeyboardMarkup(inline_keyboard=[
-                        [InlineKeyboardButton(text="\U0001f4c2 GET MY FREE BLUEPRINT", url=make_bot_link("ig"))],
                         [InlineKeyboardButton(text="💎 JOIN VAULT DIRECTLY", url=CHANNEL_LINK)],
                     ])
-                    grace_line = (
-                        "*You have a free blueprint waiting.* "
-                        "It's been sitting here for 2 days unclaimed.\n\n"
-                        if grace_ready else
-                        "*The Vault is open.* It's been open for 2 days.\n\n"
-                    )
                     await bot.send_message(
                         uid,
                         f"⏰ *{_escape_md(name)} — 48 hours in.*\n\n"
-                        f"{grace_line}"
-                        f"and the *{vault_count:,} people* already inside.\n"
+                        f"*The Vault is open.* It's been open for 2 days — every blueprint is waiting for you,\n"
+                        f"along with the *{vault_count:,} people* already inside.\n"
                         f"{_get_rating_social_proof()}\n\n"
                         f"No pressure. No catch.\n"
                         "*Just one tap.*",
@@ -225,11 +227,14 @@ async def content_streak_monitor():
     while True:
         try:
             await asyncio.sleep(24 * 3600)
+            if is_quiet_hours():
+                continue  # never DM at night; next daily run picks them up
             now = now_local()
             vault_count = await get_vault_member_count_async()
 
             candidates = col_user_verification.find(
                 {
+                    "bot_unreachable": {"$ne": True},
                     "last_content_access_at": {
                         "$lte": now - timedelta(days=7),
                         "$exists": True,
@@ -245,6 +250,8 @@ async def content_streak_monitor():
                 name = doc.get("first_name") or "there"
                 if not uid:
                     continue
+                if is_banned(uid):
+                    continue  # never message / reward banned users
                 # Mark before send
                 col_user_verification.update_one(
                     {"user_id": uid},
@@ -321,6 +328,8 @@ async def blocked_user_reengagement_scheduler():
                 name = doc.get("first_name") or "there"
                 if not uid:
                     continue
+                if is_banned(uid):
+                    continue  # never message / reward banned users
                 # Mark before send — if still blocked, exception fires and we move on
                 col_user_verification.update_one(
                     {"user_id": uid},
@@ -376,23 +385,31 @@ async def referral_payout_scheduler() -> None:
             for ref in matured:
                 referred_id = ref["referred_id"]
                 referrer_id = ref["referrer_id"]
+                if is_banned(referrer_id):
+                    continue  # stays in hold; pays out only if/when the ban is lifted
                 try:
                     uv            = col_user_verification.find_one({"user_id": referred_id}, {"vault_joined": 1, "first_name": 1})
                     still_in      = (uv or {}).get("vault_joined", False)
                     referred_name = (uv or {}).get("first_name") or "Member"
 
                     if still_in:
-                        col_referrals.update_one(
-                            {"_id": ref["_id"]},
+                        # Conditional transition: if the user left (clawback set status to
+                        # 'cancelled') between find() and here, we must NOT pay.
+                        if col_referrals.update_one(
+                            {"_id": ref["_id"], "status": "holding"},
                             {"$set": {"status": "confirmed", "paid_at": now}}
-                        )
+                        ).modified_count == 0:
+                            continue
                         asyncio.create_task(
                             deliver_referral_reward(referrer_id, referred_name, referred_id),
                             name=f"ref_payout_{referrer_id}_{referred_id}"
                         )
                         confirmed_count = col_referrals.count_documents({"referrer_id": referrer_id, "status": "confirmed"})
                         asyncio.create_task(_check_milestone_rewards(referrer_id, confirmed_count))
-                        asyncio.create_task(_check_and_fire_referral_tier(referrer_id, referred_name, confirmed_count))
+                        _referrer_doc = col_user_verification.find_one({"user_id": referrer_id}, {"first_name": 1}) or {}
+                        asyncio.create_task(_check_and_fire_referral_tier(
+                            referrer_id, _referrer_doc.get("first_name") or "Agent", confirmed_count
+                        ))
                         # S3: Behavior win check for 1st and 5th confirmed referrals
                         check_and_fire_behavior_wins(
                             referrer_id, "referral", {"count": confirmed_count}
@@ -400,7 +417,7 @@ async def referral_payout_scheduler() -> None:
                         logger.info(f"[REFERRAL PAYOUT] Matured: {referred_id} -> referrer {referrer_id}")
                     else:
                         col_referrals.update_one(
-                            {"_id": ref["_id"]},
+                            {"_id": ref["_id"], "status": "holding"},
                             {"$set": {"status": "cancelled", "cancelled_at": now}}
                         )
                         logger.info(f"[REFERRAL PAYOUT] Cancelled (left during hold): {referred_id}")
@@ -429,10 +446,11 @@ async def referral_payout_scheduler() -> None:
                     continue   # Left already, skip
                 payout_due  = now + timedelta(hours=REFERRAL_HOLD_HOURS)
                 referred_nm = (referred_name_uv or {}).get("first_name") or "Member"
-                col_referrals.update_one(
-                    {"_id": ref["_id"]},
+                if col_referrals.update_one(
+                    {"_id": ref["_id"], "status": "pending"},
                     {"$set": {"status": "holding", "confirmed_at": now, "payout_due_at": payout_due}}
-                )
+                ).modified_count == 0:
+                    continue
                 promoted.add(referrer_id)
                 due_fmt = payout_due.strftime("%b %d  %I:%M %p")
                 try:
@@ -544,6 +562,8 @@ async def inactive_member_monitor():
     while True:
         try:
             await asyncio.sleep(6 * 3600)   # Run every 6 hours
+            if is_quiet_hours():
+                continue  # reminders never go out at night
             
             now = now_local()
             
@@ -558,8 +578,13 @@ async def inactive_member_monitor():
                 left_at = doc.get("vault_left_at")
                 if not user_id or not left_at:
                     continue
+                if is_banned(user_id):
+                    continue  # banned users get no rejoin reminders
                 
-                days_out = (now - left_at).days
+                left_dt = normalize_local_dt(left_at)
+                if not left_dt:
+                    continue  # unparseable value must not crash the run for every other user
+                days_out = (now - left_dt).days
                 first_name = doc.get("first_name") or "Member"
                 
                 # ── SAFETY CHECK: Is user actually back in vault? ──────────────
@@ -733,147 +758,91 @@ async def inactive_member_monitor():
 
 async def blueprint_link_checker():
     """
-    Weekly background task: verify all blueprint and IG content links are alive.
-    Runs every 7 days. Flags dead links in DB and sends owner a single batched alert.
-    Skips Telegram file IDs (no URL to check). Safe to run — never modifies content.
+    Weekly background task: verify blueprint and IG content links are alive.
+
+    Safety rules (a false "dead" verdict would hide real content from users):
+      • Only a definitive HTTP 404 / 410 auto-disables an item.
+      • Any other error status, timeout or network failure is REPORTED, never disabled.
+      • HEAD-hostile hosts (405/403/501 on HEAD) are re-checked with GET.
+      • A healthy result clears a previous auto-disable.
     """
+    _DEAD_STATUSES = {404, 410}
+
+    async def _probe(session, url: str) -> int | None:
+        """Return the HTTP status, or None if unreachable."""
+        try:
+            async with session.head(url, allow_redirects=True) as r:
+                if r.status not in (403, 405, 501):
+                    return r.status
+            async with session.get(url, allow_redirects=True) as r:
+                return r.status
+        except Exception:
+            return None
+
+    async def _check_collection(session, col, items, url_fields, kind, code_of, title_of, report):
+        for item in items:
+            url = next((item.get(f) for f in url_fields if str(item.get(f) or "").startswith("http")), "")
+            if not url:
+                continue  # Telegram file IDs / empty fields
+            status = await _probe(session, url)
+            now = now_local()
+            if status is not None and status < 400:
+                col.update_one(
+                    {"_id": item["_id"]},
+                    {"$set": {"link_last_checked": now, "link_http_status": status},
+                     "$unset": {"link_disabled": "", "link_disabled_at": ""}}
+                )
+            elif status in _DEAD_STATUSES:
+                col.update_one(
+                    {"_id": item["_id"]},
+                    {"$set": {"link_disabled": True, "link_disabled_at": now,
+                              "link_last_checked": now, "link_http_status": status}}
+                )
+                report.append({"type": kind, "code": code_of(item), "title": title_of(item),
+                               "status": f"HTTP {status} — auto-disabled"})
+            else:
+                col.update_one({"_id": item["_id"]}, {"$set": {"link_last_checked": now, "link_http_status": status}})
+                report.append({"type": kind, "code": code_of(item), "title": title_of(item),
+                               "status": f"HTTP {status}" if status else "unreachable"})
+            await asyncio.sleep(0.5)  # gentle rate-limit between requests
+
     # Wait 30 min after startup before first check (avoid hitting rate limits on cold start)
     await asyncio.sleep(1800)
     while True:
         try:
-            broken_items = []
-
+            broken_items: list[dict] = []
             async with aiohttp.ClientSession(
-                timeout=aiohttp.ClientTimeout(total=10),
-                headers={"User-Agent": "MSANode-LinkChecker/1.0"}
+                timeout=aiohttp.ClientTimeout(total=15),
+                headers={"User-Agent": "Mozilla/5.0 (compatible; MSANode-LinkChecker/1.1)"}
             ) as session:
+                pdfs = list(col_pdfs.find({}, {"_id": 1, "msa_code": 1, "name": 1, "title": 1, "link": 1, "pdf_url": 1, "url": 1}))
+                await _check_collection(
+                    session, col_pdfs, pdfs, ("link", "pdf_url", "url"), "PDF",
+                    lambda d: d.get("msa_code", "?"),
+                    lambda d: str(d.get("name") or d.get("title") or "Untitled"),
+                    broken_items,
+                )
+                ig_items = list(col_ig_content.find({}, {"_id": 1, "cc_code": 1, "start_code": 1, "caption": 1, "content_url": 1, "link": 1}))
+                await _check_collection(
+                    session, col_ig_content, ig_items, ("content_url", "link"), "IG",
+                    lambda d: d.get("cc_code") or d.get("start_code", "?"),
+                    lambda d: str(d.get("caption") or "IG Content"),
+                    broken_items,
+                )
 
-                # ── Check PDF blueprints ──────────────────────────────────────
-                pdfs = list(col_pdfs.find({}, {
-                    "_id": 1, "msa_code": 1, "title": 1,
-                    "pdf_url": 1, "file_id": 1
-                }))
-                for pdf in pdfs:
-                    url = pdf.get("pdf_url") or pdf.get("url", "")
-                    if not url or not url.startswith("http"):
-                        continue  # Skip Telegram file IDs and empty fields
-                    try:
-                        async with session.head(url, allow_redirects=True) as r:
-                            if r.status >= 400:
-                                broken_items.append({
-                                    "type": "PDF",
-                                    "code": pdf.get("msa_code", "?"),
-                                    "title": pdf.get("title", "Untitled"),
-                                    "status": r.status
-                                })
-                                # Auto-disable: blocks delivery until fixed
-                                col_pdfs.update_one(
-                                    {"_id": pdf["_id"]},
-                                    {"$set": {
-                                        "link_status": "broken",
-                                        "link_disabled": True,
-                                        "link_disabled_at": now_local(),
-                                        "link_last_checked": now_local(),
-                                        "link_http_status": r.status
-                                    }}
-                                )
-                            else:
-                                # Link healthy — clear any previous disabled flag
-                                col_pdfs.update_one(
-                                    {"_id": pdf["_id"]},
-                                    {
-                                        "$set": {
-                                            "link_status": "ok",
-                                            "link_last_checked": now_local()
-                                        },
-                                        "$unset": {"link_disabled": "", "link_disabled_at": ""}
-                                    }
-                                )
-                    except Exception:
-                        broken_items.append({
-                            "type": "PDF",
-                            "code": pdf.get("msa_code", "?"),
-                            "title": pdf.get("title", "Untitled"),
-                            "status": "TIMEOUT"
-                        })
-                        col_pdfs.update_one(
-                            {"_id": pdf["_id"]},
-                            {"$set": {
-                                "link_status": "timeout",
-                                "link_disabled": True,
-                                "link_disabled_at": now_local(),
-                                "link_last_checked": now_local()
-                            }}
-                        )
-                    await asyncio.sleep(0.5)  # gentle rate-limit between requests
-
-                # ── Check IG content ──────────────────────────────────────────
-                ig_items = list(col_ig_content.find({}, {
-                    "_id": 1, "cc_code": 1, "start_code": 1, "caption": 1,
-                    "content_url": 1, "link": 1
-                }))
-                for item in ig_items:
-                    url = item.get("content_url") or item.get("link", "")
-                    if not url or not url.startswith("http"):
-                        continue
-                    try:
-                        async with session.head(url, allow_redirects=True) as r:
-                            if r.status >= 400:
-                                broken_items.append({
-                                    "type": "IG",
-                                    "code": item.get("cc_code") or item.get("start_code", "?"),
-                                    "title": str(item.get("caption", "IG Content"))[:40],
-                                    "status": r.status
-                                })
-                                col_ig_content.update_one(
-                                    {"_id": item["_id"]},
-                                    {"$set": {
-                                        "link_status": "broken",
-                                        "link_disabled": True,
-                                        "link_disabled_at": now_local(),
-                                        "link_last_checked": now_local()
-                                    }}
-                                )
-                            else:
-                                col_ig_content.update_one(
-                                    {"_id": item["_id"]},
-                                    {
-                                        "$set": {
-                                            "link_status": "ok",
-                                            "link_last_checked": now_local()
-                                        },
-                                        "$unset": {"link_disabled": "", "link_disabled_at": ""}
-                                    }
-                                )
-                    except Exception:
-                        broken_items.append({
-                            "type": "IG",
-                            "code": item.get("cc_code") or item.get("start_code", "?"),
-                            "title": str(item.get("caption", "IG Content"))[:40],
-                            "status": "TIMEOUT"
-                        })
-                        col_ig_content.update_one(
-                            {"_id": item["_id"]},
-                            {"$set": {
-                                "link_status": "timeout",
-                                "link_disabled": True,
-                                "link_disabled_at": now_local(),
-                                "link_last_checked": now_local()
-                            }}
-                        )
-                    await asyncio.sleep(0.5)
-
-            # ── Send owner alert if any broken links found ────────────────────
             if broken_items:
-                alert_lines = [f"⚠️ **BLUEPRINT LINK HEALTH ALERT**\n{len(broken_items)} link(s) appear broken:\n"]
-                for b in broken_items[:20]:  # cap at 20 to avoid message overflow
-                    alert_lines.append(f"• [{b['type']}] `{b['code']}` — {b['title'][:35]} (HTTP {b['status']})")
+                alert_lines = [f"⚠️ <b>BLUEPRINT LINK HEALTH ALERT</b>\n{len(broken_items)} link(s) need attention:\n"]
+                for item in broken_items[:20]:  # cap at 20 to avoid message overflow
+                    alert_lines.append(
+                        f"• [{item['type']}] <code>{html.escape(str(item['code']))}</code> — "
+                        f"{html.escape(item['title'][:35])} ({item['status']})"
+                    )
                 if len(broken_items) > 20:
-                    alert_lines.append(f"_...and {len(broken_items) - 20} more. Check Atlas for full list._")
-                alert_lines.append("\n_Review and update the affected content in your content library._")
+                    alert_lines.append(f"<i>...and {len(broken_items) - 20} more.</i>")
+                alert_lines.append("\n<i>Only HTTP 404/410 links were auto-disabled; others are reported only.</i>")
                 try:
-                    await bot.send_message(OWNER_ID, "\n".join(alert_lines), parse_mode=ParseMode.MARKDOWN)
-                    logger.info(f"[LinkChecker] Alert sent: {len(broken_items)} broken link(s)")
+                    await bot.send_message(OWNER_ID, "\n".join(alert_lines), parse_mode=ParseMode.HTML)
+                    logger.info(f"[LinkChecker] Alert sent: {len(broken_items)} problem link(s)")
                 except Exception as e:
                     logger.error(f"[LinkChecker] Could not send owner alert: {e}")
             else:

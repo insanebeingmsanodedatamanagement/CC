@@ -25,7 +25,8 @@ import zipfile
 from bot2.config import BACKUP_MONGO_DB_NAME, BACKUP_MONGO_URI, MASTER_ADMIN_ID, MONGO_DB_NAME, MONGO_URI, REVIEW_LOG_CHANNEL, _BOT1_GDRIVE_FOLDER_ID, _BOT2_GDRIVE_FOLDER_ID, bot, format_datetime, logger, now_local
 from bot2.database import col_backup_history, col_bot1_backups, col_bot1_restore_data, col_bot2_backups, col_bot2_restore_data, col_broadcasts, col_msa_ids, col_support_tickets, col_user_tracking, col_user_verification, db
 from bot2.handlers.core import back_to_main
-from bot2.services.backup_engine import _BOT_COLLECTIONS, _backup_mongo_client, _export_bot_collections, _gdrive_file_exists, _gdrive_get_or_create_folder, _gdrive_get_week_label, _get_gdrive_service, force_backup_to_cluster
+from bot2.services.once import claim_once
+from bot2.services.backup_engine import _BOT_COLLECTIONS, _backup_mongo_client, _unpack_snapshot, _export_bot_collections, _gdrive_file_exists, _gdrive_get_or_create_folder, _gdrive_get_week_label, _get_gdrive_service, force_backup_to_cluster
 from bot2.services.core_services import get_backup_menu, has_permission, log_action
 
 router = Router(name="bot2_backup")
@@ -254,7 +255,7 @@ def _build_cumulative_zip(bot_name: str, from_key: str, to_key: str) -> tuple:
         # Merge & deduplicate (newest snapshot wins per _id)
         merged: dict = {}
         for rec in records:
-            for col_name, col_data in rec.get("data", {}).items():
+            for col_name, col_data in _unpack_snapshot(rec).items():
                 docs = col_data.get("documents", [])
                 if col_name not in merged:
                     merged[col_name] = {}
@@ -535,7 +536,7 @@ def _generate_full_backup_export(db_choice: str, bot_choice: str, fmt_choice: st
                 if bcol_name in bkp_db.list_collection_names():
                     records = list(bkp_db[bcol_name].find({}).sort("backup_date", 1))
                     for rec in records:
-                        for col_name_in, col_data in rec.get("data", {}).items():
+                        for col_name_in, col_data in _unpack_snapshot(rec).items():
                             docs = col_data.get("documents", [])
                             if col_name_in not in exported_cols:
                                 exported_cols[col_name_in] = {}
@@ -1903,10 +1904,11 @@ def _build_backup_history_page(bot_scope: str, page: int = 1, page_size: int = 6
             bkp_db = bkp_client[BACKUP_MONGO_DB_NAME]
             col_name = f"{bname}_backups"
             col = bkp_db[col_name]
-            for doc in col.find({"bot": bname}, {"window_key": 1, "created_at": 1, "data": 1, "gdrive_uploaded": 1}).sort("created_at", -1).limit(50):
+            # Snapshots carry `backup_date` + a precomputed `docs` count — no need to load the payload
+            for doc in col.find({"bot": bname}, {"window_key": 1, "backup_date": 1, "created_at": 1, "docs": 1, "gdrive_uploaded": 1}).sort("backup_date", -1).limit(50):
                 w_key = doc.get("window_key", "")
-                c_at  = doc.get("created_at") or doc.get("timestamp")
-                doc_cnt = sum(len(v) for v in doc.get("data", {}).values()) if isinstance(doc.get("data"), dict) else 0
+                c_at  = doc.get("backup_date") or doc.get("created_at") or doc.get("timestamp")
+                doc_cnt = int(doc.get("docs") or 0)
                 g_str = " (☁️ GDrive Uploaded)" if doc.get("gdrive_uploaded") else ""
 
                 if isinstance(c_at, datetime):
@@ -2388,137 +2390,67 @@ async def ttl_toggle_execute(message: types.Message, state: FSMContext):
 
 async def ttl_background_safety_auditor():
     """
-    Automated 90-Day Safety Auditor & Purge Engine:
-    Runs every 12 hours.
-    For records in MSANodeBackups with TTL active:
-      - If older than 90 days:
-          1. Re-verifies Google Drive file existence.
-          2. If GDrive verified -> Purge snapshot from MSANodeBackups & report to Admin.
-          3. If GDrive file missing -> CANCEL TTL automatically & send URGENT WARNING to Admin.
+    Daily early-warning for the 90-day backup TTL.
+
+    Cluster snapshots are deleted automatically by MongoDB's TTL index on `backup_date`
+    after 90 days — whether or not they reached Google Drive. This auditor finds
+    snapshots older than 80 days that are NOT marked as uploaded to Google Drive and
+    warns the owner while there are still ~10 days to upload them
+    (💾 BACKUP → ☁️ GDRIVE SYSTEM). One alert per bot per month.
     """
-    logger.info("🛡️ [TTL_AUDITOR] Initialized 90-day automated GDrive safety auditor")
-    await asyncio.sleep(60)  # Wait 1 min after startup
+    logger.info("🛡️ [TTL_AUDITOR] Initialized — warns before un-uploaded snapshots expire")
+    await asyncio.sleep(300)
     while True:
         try:
             loop = asyncio.get_event_loop()
+
             def _run_audit():
                 bkp_uri     = BACKUP_MONGO_URI or MONGO_URI
                 bkp_db_name = BACKUP_MONGO_DB_NAME or "MSANodeBackups"
                 bkp_client  = _backup_mongo_client(bkp_uri, serverSelectionTimeoutMS=10000)
-                bkp_db      = bkp_client[bkp_db_name]
-                
-                cutoff_90d = datetime.now(timezone.utc) - timedelta(days=90)
-                reports    = []
+                try:
+                    bkp_db = bkp_client[bkp_db_name]
+                    warn_before = datetime.now(timezone.utc) - timedelta(days=80)
+                    at_risk = []
+                    for bot_name in ("bot1", "bot2"):
+                        col = bkp_db[f"{bot_name}_backups"]
+                        q = {"bot": bot_name, "backup_date": {"$lte": warn_before},
+                             "gdrive_uploaded": {"$ne": True}}
+                        cnt = col.count_documents(q)
+                        if cnt:
+                            oldest = col.find_one(q, {"backup_date": 1}, sort=[("backup_date", 1)])
+                            at_risk.append({"bot": bot_name, "count": cnt,
+                                            "oldest": (oldest or {}).get("backup_date")})
+                    return at_risk
+                finally:
+                    bkp_client.close()
 
-                for bot_name in ("bot1", "bot2"):
-                    col = bkp_db[f"{bot_name}_backups"]
-                    # Find TTL active records older than 90 days
-                    query = {
-                        "bot": bot_name,
-                        "gdrive_uploaded": True,
-                        "$or": [
-                            {"created_at": {"$lte": cutoff_90d}},
-                            {"timestamp": {"$lte": cutoff_90d}}
-                        ]
-                    }
-                    old_docs = list(col.find(query))
-                    if not old_docs:
-                        continue
-
-                    # Group by month for GDrive verification
-                    by_month = {}
-                    for d in old_docs:
-                        wk = d.get("window_key", "")
+            for r in await loop.run_in_executor(None, _run_audit):
+                month_key = datetime.now(timezone.utc).strftime("%Y-%m")
+                if not claim_once(f"ttl_warning:{r['bot']}:{month_key}"):
+                    continue
+                oldest = r["oldest"]
+                expires = (oldest + timedelta(days=90)).strftime("%b %d, %Y") if isinstance(oldest, datetime) else "soon"
+                alert_text = (
+                    f"⚠️ <b>BACKUPS EXPIRING WITHOUT A GOOGLE DRIVE COPY — {r['bot'].upper()}</b>\n\n"
+                    f"<b>{r['count']}</b> cluster snapshot(s) are over 80 days old and are <b>not</b> "
+                    f"marked as uploaded to Google Drive.\n"
+                    f"The oldest is deleted automatically on <b>{expires}</b> (90-day TTL).\n\n"
+                    f"<b>Action:</b> 💾 BACKUP → ☁️ GDRIVE SYSTEM to upload that month before it expires."
+                )
+                for dest in (MASTER_ADMIN_ID, REVIEW_LOG_CHANNEL):
+                    if dest:
                         try:
-                            fdt = datetime.strptime(wk[:10], "%Y-%m-%d")
-                            yr  = str(fdt.year)
-                            ml  = fdt.strftime("%B %Y")
+                            await bot.send_message(dest, alert_text, parse_mode="HTML")
                         except Exception:
-                            yr  = str(cutoff_90d.year)
-                            ml  = cutoff_90d.strftime("%B %Y")
-                        if ml not in by_month:
-                            by_month[ml] = {"year": yr, "docs": []}
-                        by_month[ml]["docs"].append(d)
-
-                    purged_cnt  = 0
-                    canceled_cnt = 0
-
-                    for ml, info in by_month.items():
-                        yr = info["year"]
-                        docs = info["docs"]
-                        # Double-check GDrive
-                        gdrive_ok = _verify_gdrive_has_month_data(bot_name, yr, ml)
-                        doc_ids   = [d["_id"] for d in docs]
-
-                        if gdrive_ok:
-                            # Safely purge from MSANodeBackups
-                            res = col.delete_many({"_id": {"$in": doc_ids}})
-                            purged_cnt += res.deleted_count
-                            try:
-                                col_backup_history.insert_one({
-                                    "bot": bot_name,
-                                    "action": "🗑️ TTL 90-Day Purge",
-                                    "details": f"{ml} | {res.deleted_count} snapshots purged (Verified on GDrive)",
-                                    "timestamp": datetime.now(timezone.utc)
-                                })
-                            except Exception: pass
-                        else:
-                            # GDrive file missing! CANCEL TTL to protect data
-                            col.update_many({"_id": {"$in": doc_ids}}, {"$unset": {"gdrive_uploaded": "", "gdrive_uploaded_at": ""}})
-                            canceled_cnt += len(docs)
-                            try:
-                                col_backup_history.insert_one({
-                                    "bot": bot_name,
-                                    "action": "⚠️ TTL Safety Cancelled",
-                                    "details": f"{ml} | GDrive data missing! TTL auto-deactivated.",
-                                    "timestamp": datetime.now(timezone.utc)
-                                })
-                            except Exception: pass
-
-                    if purged_cnt > 0 or canceled_cnt > 0:
-                        reports.append({
-                            "bot": bot_name, "purged": purged_cnt, "canceled": canceled_cnt
-                        })
-
-                bkp_client.close()
-                return reports
-
-            results = await loop.run_in_executor(None, _run_audit)
-
-            for r in results:
-                b_name = r["bot"].upper()
-                if r["canceled"] > 0:
-                    alert_text = (
-                        f"🚨 <b>URGENT TTL SAFETY ALERT — {b_name}</b>\n\n"
-                        f"<b>Warning:</b> {r['canceled']} snapshots were older than 90 days, "
-                        f"but backup file was <b>NOT found on Google Drive</b>!\n\n"
-                        f"🛡️ <b>Action Taken:</b> TTL auto-deactivated. Database snapshots preserved in MSANodeBackups."
-                    )
-                    if REVIEW_LOG_CHANNEL:
-                        try: await bot.send_message(REVIEW_LOG_CHANNEL, alert_text, parse_mode="HTML")
-                        except Exception: pass
-                    if MASTER_ADMIN_ID:
-                        try: await bot.send_message(MASTER_ADMIN_ID, alert_text, parse_mode="HTML")
-                        except Exception: pass
-
-                if r["purged"] > 0:
-                    report_text = (
-                        f"🛡️ <b>TTL 90-DAY AUTOMATED PURGE REPORT</b>\n\n"
-                        f"Bot: <code>{b_name}</code>\n"
-                        f"Snapshots Purged: <b>{r['purged']}</b>\n"
-                        f"GDrive Status: <b>Verified safe on Google Drive before purge ☁️</b>\n"
-                        f"Main DB: 100% Intact."
-                    )
-                    if REVIEW_LOG_CHANNEL:
-                        try: await bot.send_message(REVIEW_LOG_CHANNEL, report_text, parse_mode="HTML")
-                        except Exception: pass
+                            pass
 
         except asyncio.CancelledError:
             break
         except Exception as e:
             logger.error(f"[TTL_AUDITOR] Scheduler error: {e}")
 
-        await asyncio.sleep(43200)  # Check every 12 hours
+        await asyncio.sleep(24 * 3600)
 
 
 class _RSBStates(StatesGroup):

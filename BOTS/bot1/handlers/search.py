@@ -14,20 +14,36 @@ import secrets
 from aiogram import types
 
 from bot1.config import ANIM_DELAY, ANIM_FAST, ANIM_MEDIUM, ANIM_SLOW, INSTAGRAM_LINK, YOUTUBE_LINK, _escape_md, get_bot_fallback_link, logger, now_local
-from bot1.database import col_pdfs, col_suspended_features, col_user_verification
+from bot1.database import col_pdfs, col_suspended_features
 from bot1.handlers.menu import _handle_main_tutorial_request
 from bot1.keyboards import get_banned_user_keyboard, get_user_menu, get_verification_keyboard
 from bot1.services.anti_spam import _check_freeze, anti_spam, rate_limit, safe_delete_message
 from bot1.services.content_delivery import CONTENT_PACKS
 from bot1.services.tracking import _award_link_credits_if_new, _is_new_unique_click, _store_initial_source
-from bot1.services.verification import _require_vault, check_channel_membership, check_if_banned, check_maintenance_mode, get_user_verification_status, send_psychological_vault_lock_message, update_verification_status
+from bot1.services.verification import _require_vault, check_channel_membership, check_if_banned, check_maintenance_mode, get_user_verification_status
 from bot1.states import SearchCodeStates
 
 router = Router(name="search")
 
+
+async def _send_vault_gate(message: types.Message) -> None:
+    """Shown when a non-member reaches code entry: nothing was delivered, so say exactly that."""
+    user_id = message.from_user.id
+    user_data = get_user_verification_status(user_id)
+    was_ever_verified = user_data.get("ever_verified", False)
+    await message.answer(
+        f"🔐 *Vault Access Required*\n\n"
+        f"{_escape_md(message.from_user.first_name or 'Agent')}, MSA codes unlock content for "
+        f"*Vault members only*.\n\n"
+        "*Join the free Vault below — then enter your code again.*",
+        reply_markup=get_verification_keyboard(user_id, user_data, show_all=not was_ever_verified),
+        parse_mode=ParseMode.MARKDOWN,
+    )
+
+
 @router.message(
     F.text == "❌ CANCEL",
-    ~StateFilter(SearchCodeStates.waiting_for_code, SearchCodeStates.waiting_for_first_code)
+    ~StateFilter(SearchCodeStates.waiting_for_code)
 )
 @rate_limit(1.0)  # 1 second cooldown for cancel
 async def cancel_search_handler(message: types.Message, state: FSMContext):
@@ -134,7 +150,7 @@ async def search(message: types.Message, state: FSMContext):
     msg = await message.answer("🔍 Opening code search...")
     await asyncio.sleep(ANIM_FAST)
     await safe_delete_message(msg)
-    first_name = message.from_user.first_name
+    first_name = message.from_user.first_name or "Agent"
     
     # Add cancel button
     cancel_kb = ReplyKeyboardMarkup(
@@ -229,7 +245,10 @@ async def process_search_code(message: types.Message, state: FSMContext):
     # Sanitize user input: strip invisible unicode + escape regex metacharacters
     import re as _re
     _safe_code = _re.escape(code.encode('ascii', 'ignore').decode('ascii').strip())
-    pdf_doc = col_pdfs.find_one({"msa_code": {"$regex": f"^{_safe_code}$", "$options": "i"}})
+    pdf_doc = (
+        col_pdfs.find_one({"msa_code": {"$regex": f"^{_safe_code}$", "$options": "i"}, "is_scheduled": {"$ne": True}})  # hide scheduled drops until live
+        if _safe_code else None  # emoji-only / non-latin input would otherwise match a blank msa_code
+    )
     
     # Check if code exists
     if not pdf_doc:
@@ -243,7 +262,7 @@ async def process_search_code(message: types.Message, state: FSMContext):
         is_yt_flow = state_data.get("is_yt_flow", False)
         
         # Personalize error message
-        first_name = message.from_user.first_name
+        first_name = _escape_md(message.from_user.first_name or "Agent")
         is_vault_member = await check_channel_membership(message.from_user.id)
         
         # Invalid code — YT for codes, IG for more content
@@ -269,35 +288,15 @@ async def process_search_code(message: types.Message, state: FSMContext):
     await msg.edit_text("🔓 Unlocking your content...")
     await asyncio.sleep(ANIM_SLOW)
     
-    # 🎁 CONSUME GRACE-PASS if available (user is not in vault but has one free pass)
+    # Vault first, always — never deliver content to a non-member
     user_id = message.from_user.id
-    _ = get_user_verification_status(user_id)
-    grace_allowed = False
-    grace_consumed = True
     is_in_vault = await check_channel_membership(user_id)
-    
-    if not is_in_vault and grace_allowed and not grace_consumed:
-        # User has grace and hasn't used it yet - consume it now atomically
-        try:
-            col_user_verification.update_one(
-                {
-                    "user_id": user_id,
-                    "grace_allowed": True,
-                    "grace_consumed": False  # Ensure not already consumed (atomic check)
-                },
-                {
-                    "$set": {
-                        "grace_consumed": True,
-                        "grace_consumed_at": now_local(),
-                        "grace_consumed_via": "UNKNOWN_SEARCH"
-                    }
-                }
-            )
+    if not is_in_vault:
+        await safe_delete_message(msg)
+        await state.clear()
+        await _send_vault_gate(message)
+        return
 
-            logger.info(f"✅ Grace-pass consumed for user {user_id} via SEARCH CODE")
-        except Exception as grace_err:
-            logger.error(f"⚠️ Failed to consume grace for user {user_id}: {grace_err}")
-    
     # 📊 TRACK CLICK ANALYTICS for YT Code clicks
     first_name = message.from_user.first_name or "Agent"
     try:
@@ -307,7 +306,7 @@ async def process_search_code(message: types.Message, state: FSMContext):
             col_pdfs.update_one(
                 {"_id": pdf_doc["_id"]},
                 {
-                    "$inc": {"yt_code_clicks": 1, "clicks": 1},
+                    "$inc": {"yt_code_clicks": 1, "clicks": 1, "clicks_this_week": 1},
                     "$set": {"last_yt_code_click": now_local(), "last_clicked_at": now_local()}
                 }
             )
@@ -480,207 +479,3 @@ async def process_search_code(message: types.Message, state: FSMContext):
         f"🔒 **AUTHENTICATION REQUIRED**\n\n{_escape_md(first_name)}, the agent is waiting.\nEnter your **MSA CODE** to decrypt the asset.\n\n*Precision is key.*\n\n`ENTER MSA CODE BELOW:`\n\n⚪️ _Reply 'CANCEL' to cancel this operation._",
         parse_mode=ParseMode.MARKDOWN
     )
-
-
-@router.message(SearchCodeStates.waiting_for_first_code, ~F.text.startswith("/"))
-@rate_limit(1.5)
-@anti_spam("process_first_search")
-async def process_first_unknown_start_code(message: types.Message, state: FSMContext):
-    """Process the MSA code input for first-time unknown start"""
-    user_id = message.from_user.id
-    incoming_text = (message.text or "").strip()
-
-    # 🔒 STRICT SECURITY: Cancel only works for vault members — non-vault must enter code
-    if incoming_text in {"❌ CANCEL", "CANCEL", "🏠 MAIN MENU", "🔙 BACK TO MENU"}:
-        _f_cancel_uid = message.from_user.id
-        _f_cancel_in_vault = await check_channel_membership(_f_cancel_uid)
-        if not _f_cancel_in_vault:
-            # Non-vault first-time user — block cancel, keep state active
-            first_name = message.from_user.first_name or "User"
-            await message.answer(
-                f"⚡ **AGENT ACTIVATED, {_escape_md(first_name)}**\n\n"
-                f"You've just unlocked access to the **MSA NODE** system.\n\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                f"🔑 **ENTER YOUR MSA CODE**\n\n"
-                f"Every piece of premium content — blueprints, AI tools, guides — is unlocked with a unique **MSA Code**.\n\n"
-                f"📸 Find your code on **Instagram** or **YouTube**.\n"
-                f"Then type it below to unlock your first blueprint instantly.\n\n"
-                f"━━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-                "`TYPE YOUR MSA CODE BELOW:`",
-                reply_markup=ReplyKeyboardRemove(),
-                parse_mode=ParseMode.MARKDOWN
-            )
-            return  # State preserved — must enter valid code
-        # Vault member — allow cancel
-        await state.clear()
-        await message.answer(
-            "❌ **SEARCH CANCELLED**\n\n`Operation aborted. Returning to main menu...`",
-            reply_markup=get_user_menu(_f_cancel_uid),
-            parse_mode=ParseMode.MARKDOWN
-        )
-        return
-
-    if not incoming_text:
-        await message.answer("⚠️ Please type a valid MSA CODE.")
-        return
-
-    code = incoming_text
-
-    # 🎬 FAST CODE LOOKUP
-    msg = await message.answer("🔍 Checking your code...")
-    await asyncio.sleep(ANIM_FAST)
-
-    # 🔍 DATABASE QUERY (Case-insensitive, ReDoS-safe)
-    import re as _re
-    _safe_code = _re.escape(code.encode('ascii', 'ignore').decode('ascii').strip())
-    pdf_doc = col_pdfs.find_one({"msa_code": {"$regex": f"^{_safe_code}$", "$options": "i"}})
-
-    if not pdf_doc:
-        await msg.edit_text("🚫 ACCESS DENIED")
-        await asyncio.sleep(ANIM_SLOW)
-        await safe_delete_message(msg)
-
-        first_name = message.from_user.first_name
-        is_vault_member = await check_channel_membership(message.from_user.id)
-        
-        # Invalid code — YT for codes, IG for more content
-        error_msg = (
-            f"⚠️ **INCORRECT MSA CODE**\n\n"
-            f"{first_name}, that code doesn't exist in the system.\n"
-            f"**Please enter the correct code and try again.**\n\n"
-            f"▶️ **MSA Codes are found in YouTube videos only.**\n"
-            f"Watch the video, find the code, and enter it here.\n\n"
-            "📸 **On Instagram?** Explore more exclusive blueprints and premium content — no codes needed."
-        )
-        if is_vault_member:
-            error_msg += "\n\n⚪️ _Press 'CANCEL' to abort._"
-        retry_kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="▶️ GET CODE FROM YOUTUBE", url=YOUTUBE_LINK)],
-            [InlineKeyboardButton(text="📸 MORE BLUEPRINTS ON INSTAGRAM", url=INSTAGRAM_LINK)]
-        ])
-        await message.answer(error_msg, reply_markup=retry_kb, parse_mode=ParseMode.MARKDOWN)
-        return
-
-    # ✅ VALID CODE — Identity confirmation
-    await msg.edit_text("🔓 Unlocking your content...")
-    await asyncio.sleep(ANIM_SLOW)
-
-    first_name = message.from_user.first_name
-    await msg.edit_text(
-        f"✅ **IDENTITY CONFIRMED: {_escape_md(first_name)}**\n\n`Secure Delivery In Progress...`",
-        parse_mode=ParseMode.MARKDOWN
-    )
-    await asyncio.sleep(ANIM_DELAY)
-    await safe_delete_message(msg)
-
-    # 1️⃣ PDF DELIVERY
-    pdf_link = pdf_doc.get("link") or get_bot_fallback_link()
-    pdf_btn_text = CONTENT_PACKS["PDF_BUTTONS"][secrets.randbelow(len(CONTENT_PACKS["PDF_BUTTONS"]))]
-    pdf_title_template = CONTENT_PACKS["PDF_TITLES"][secrets.randbelow(len(CONTENT_PACKS["PDF_TITLES"]))]
-    pdf_footer_template = CONTENT_PACKS["PDF_FOOTERS"][secrets.randbelow(len(CONTENT_PACKS["PDF_FOOTERS"]))]
-    try:
-        pdf_title_text = pdf_title_template.format(name=_escape_md(first_name or ""))
-    except Exception:
-        pdf_title_text = str(pdf_title_template)
-    try:
-        pdf_footer_text = pdf_footer_template.format(name=first_name)
-    except Exception:
-        pdf_footer_text = str(pdf_footer_template)
-
-    pdf_kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=pdf_btn_text, url=pdf_link)]
-    ])
-    await message.answer(
-        f"{pdf_title_text}\n\n`{pdf_footer_text}`",
-        reply_markup=pdf_kb,
-        parse_mode=ParseMode.MARKDOWN
-    )
-
-    # ⏳ DOT ANIMATION 1
-    wait_msg = await message.answer("▪️")
-    await asyncio.sleep(ANIM_MEDIUM)
-    await wait_msg.edit_text("▪️▪️")
-    await asyncio.sleep(ANIM_MEDIUM)
-    await wait_msg.edit_text("▪️▪️▪️")
-    await asyncio.sleep(ANIM_MEDIUM)
-    await safe_delete_message(wait_msg)
-
-    # 2️⃣ AFFILIATE DELIVERY
-    affiliate_link = pdf_doc.get("affiliate_link") or get_bot_fallback_link()
-    aff_title_text = CONTENT_PACKS["AFFILIATE_TITLES"][secrets.randbelow(len(CONTENT_PACKS["AFFILIATE_TITLES"]))]
-    aff_footer_template = CONTENT_PACKS["AFFILIATE_FOOTERS"][secrets.randbelow(len(CONTENT_PACKS["AFFILIATE_FOOTERS"]))]
-    try:
-        aff_footer_text = aff_footer_template.format(name=first_name)
-    except Exception:
-        aff_footer_text = str(aff_footer_template)
-
-    aff_kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="💰 ACCESS OPPORTUNITY", url=affiliate_link)]
-    ])
-    await message.answer(
-        f"{aff_title_text}\n\n━━━━━━━━━━━━━━━━\n`{aff_footer_text}`",
-        reply_markup=aff_kb,
-        parse_mode=ParseMode.MARKDOWN
-    )
-
-    # ⏳ DOT ANIMATION 2
-    wait_msg = await message.answer("▪️")
-    await asyncio.sleep(ANIM_MEDIUM)
-    await wait_msg.edit_text("▪️▪️")
-    await asyncio.sleep(ANIM_MEDIUM)
-    await wait_msg.edit_text("▪️▪️▪️")
-    await asyncio.sleep(ANIM_MEDIUM)
-    await safe_delete_message(wait_msg)
-
-    # 3️⃣ NETWORK / MSA CODE MESSAGE (dual YT + IG buttons)
-    msa_code_template = CONTENT_PACKS["MSACODE"][secrets.randbelow(len(CONTENT_PACKS["MSACODE"]))]
-    try:
-        msa_code_text = msa_code_template.format(name=_escape_md(first_name or ""))
-    except Exception:
-        msa_code_text = str(msa_code_template)
-
-    yt_btn_text_std, ig_btn_text_std = CONTENT_PACKS["MSACODE_BUTTONS"][secrets.randbelow(len(CONTENT_PACKS["MSACODE_BUTTONS"]))]
-    footer_template_std = CONTENT_PACKS["MSACODE_FOOTERS"][secrets.randbelow(len(CONTENT_PACKS["MSACODE_FOOTERS"]))]
-    try:
-        footer_text_std = footer_template_std.format(name=first_name)
-    except Exception:
-        footer_text_std = str(footer_template_std)
-
-    network_kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=yt_btn_text_std, url=YOUTUBE_LINK)],
-        [InlineKeyboardButton(text=ig_btn_text_std, url=INSTAGRAM_LINK)]
-    ])
-    await message.answer(
-        f"{msa_code_text}\n\n━━━━━━━━━━━━━━━━\n`{footer_text_std}`",
-        reply_markup=network_kb,
-        parse_mode=ParseMode.MARKDOWN
-    )
-
-    logger.info(f"First-time user {user_id} got full content delivery for code '{code}'")
-
-    await asyncio.sleep(ANIM_DELAY)
-
-    # 4. Consume grace atomically
-    await state.clear()
-    try:
-        col_user_verification.update_one(
-            {
-                "user_id": user_id,
-                "grace_allowed": True,
-                "grace_consumed": False,
-            },
-            {
-                "$set": {
-                    "grace_consumed": True,
-                    "grace_consumed_at": now_local(),
-                    "grace_consumed_via": "UNKNOWN_SEARCH",
-                }
-            }
-        )
-        logger.info(f"✅ Grace-pass consumed for user {user_id} via UNKNOWN_SEARCH")
-    except Exception as _g_err:
-        logger.error(f"⚠️ Grace consume failed for {user_id}: {_g_err}")
-
-    # 5. Vault unlock message
-    await send_psychological_vault_lock_message(user_id)
-    update_verification_status(user_id, verification_msg_id=None)

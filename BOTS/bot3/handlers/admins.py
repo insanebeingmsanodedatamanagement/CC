@@ -8,7 +8,7 @@ from aiogram.types import ReplyKeyboardMarkup
 from datetime import datetime
 import re
 
-from bot3.config import ACTIVE_ENV_FILE, MASTER_ADMIN_ID, OWNER_PASSWORD, _html_escape, bot, logger
+from bot3.config import ACTIVE_ENV_FILE, MASTER_ADMIN_ID, OWNER_ID, OWNER_PASSWORD, _html_escape, bot, logger
 from bot3.database import col_admins, col_backups, col_banned_users, col_ig_content, col_pdfs
 from bot3.services.backup_engine import create_backup_file, get_month_year_name
 from bot3.services.core_services import AdminManagementStates, AdminPermissionStates, AdminRoleStates, DEFAULT_SAFE_PERMISSIONS, PERMISSIONS, ROLES, ban_user, check_authorization, get_admin_config_menu, get_ban_config_menu, get_cancel_keyboard, get_main_menu, get_roles_menu, is_admin, is_banned, log_user_action
@@ -465,6 +465,11 @@ async def role_admin_selected(message: types.Message, state: FSMContext):
         await message.answer("⛔ You cannot modify the Master Admin.", reply_markup=get_admin_config_menu())
         await state.clear()
         return
+    # A manager must never change their OWN role (self-escalation to full access)
+    if target_admin_id == message.from_user.id and message.from_user.id not in (MASTER_ADMIN_ID, OWNER_ID):
+        await message.answer("⛔ You can't change your own role — ask the owner.", reply_markup=get_admin_config_menu())
+        await state.clear()
+        return
 
     admin_name = admin_doc.get("full_name", "Admin")
     is_locked = admin_doc.get("is_locked", False)
@@ -675,6 +680,21 @@ async def process_owner_password(message: types.Message, state: FSMContext):
         await message.answer("❌ Cancelled.", reply_markup=get_roles_menu())
         return
 
+    try:
+        await message.delete()  # never leave the owner password visible in the chat
+    except Exception:
+        pass
+    if message.from_user.id not in (MASTER_ADMIN_ID, OWNER_ID):
+        await state.clear()
+        await message.answer("⛔ Only the current owner can transfer ownership.", reply_markup=get_roles_menu())
+        return
+    if not OWNER_PASSWORD or OWNER_PASSWORD == "change_this_password_immediately":
+        await state.clear()
+        await message.answer(
+            "⛔ Ownership transfer is disabled until a private <code>OWNER_PASSWORD</code> is set in the env file.",
+            reply_markup=get_roles_menu(), parse_mode="HTML")
+        return
+
     password = message.text.strip()
     if password == OWNER_PASSWORD:
         # Check permissions — only the owner (who knows OWNER_PASSWORD) can confirm ownership transfer
@@ -757,7 +777,7 @@ async def process_owner_second_confirm(message: types.Message, state: FSMContext
             if "MASTER_ADMIN_ID=" in env_data:
                 env_data = re.sub(r"MASTER_ADMIN_ID=.*", f"MASTER_ADMIN_ID={target_admin_id}", env_data)
             else:
-                env_data += f"\\nMASTER_ADMIN_ID={target_admin_id}\\n"
+                env_data += f"\nMASTER_ADMIN_ID={target_admin_id}\n"
             with open(ACTIVE_ENV_FILE, "w", encoding="utf-8") as f:
                 f.write(env_data)
         except Exception as e:
@@ -770,9 +790,9 @@ async def process_owner_second_confirm(message: types.Message, state: FSMContext
         try:
              await bot.send_message(
                 target_admin_id,
-                "👑 <b>ALL HAIL THE NEW OWNER!</b>\\n\\n"
-                "You have been granted <b>OWNERSHIP</b> of this bot.\\n"
-                "You now have absolute power.\\n\\n"
+                "👑 <b>ALL HAIL THE NEW OWNER!</b>\n\n"
+                "You have been granted <b>OWNERSHIP</b> of this bot.\n"
+                "You now have absolute power.\n\n"
                 "*Transfer authorized by previous owner.*",
                 parse_mode="HTML"
             )
@@ -780,9 +800,9 @@ async def process_owner_second_confirm(message: types.Message, state: FSMContext
         
         await state.clear()
         await message.answer(
-            "✅ <b>OWNERSHIP TRANSFERRED!</b>\\n\\n"
-            f"New Owner: `{target_admin_id}`\\n"
-            "You are now a <b>MANAGER</b>.\\n"
+            "✅ <b>OWNERSHIP TRANSFERRED!</b>\n\n"
+            f"New Owner: `{target_admin_id}`\n"
+            "You are now a <b>MANAGER</b>.\n"
             "Please restart the bot for full effect.",
             reply_markup=get_main_menu(current_owner_id),
             parse_mode="HTML"
@@ -842,6 +862,11 @@ async def permission_admin_selected(message: types.Message, state: FSMContext):
         return
         
     target_id = int(message.text)
+    # Owner-only: your own permissions and the master admin's can't be edited by managers
+    if message.from_user.id not in (MASTER_ADMIN_ID, OWNER_ID) and target_id in (message.from_user.id, MASTER_ADMIN_ID):
+        await message.answer("⛔ Only the owner can change this admin's permissions.", reply_markup=get_admin_config_menu())
+        await state.clear()
+        return
     admin = col_admins.find_one({"user_id": target_id})
     
     if not admin:

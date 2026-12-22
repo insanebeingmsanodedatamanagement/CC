@@ -100,7 +100,7 @@ async def handle_vault_join(event: ChatMemberUpdated):
         
         # Update verification status and mark as EVER verified (for old user detection)
         was_ever_verified = existing_bot1_user.get('ever_verified', False)
-        update_verification_status(user_id, vault_joined=True, verified=True, ever_verified=True, rejoin_msg_id=None)
+        update_verification_status(user_id, vault_joined=True, verified=True, ever_verified=True, rejoin_msg_id=None, vault_joined_at=now_local())
         # Clear any inactive-tracking fields from when they left — they're back now
         col_user_verification.update_one(
             {"user_id": user_id},
@@ -116,29 +116,6 @@ async def handle_vault_join(event: ChatMemberUpdated):
         _stored_source = user_data.get("initial_source", "UNKNOWN")
         track_user_source(user_id, _stored_source, username, user_name, msa_id, getattr(member_user, "language_code", "unknown"))
         logger.info(f"📊 Vault join: user {user_id} tracked with source '{_stored_source}'")
-
-        # 📊 GRACE-TO-VAULT CONVERSION TRACKING
-        # If this user previously consumed their grace pass, record that they converted.
-        # This measures the real ROI of the free-pass feature.
-        if user_data.get("grace_consumed") and not user_data.get("grace_converted_to_vault"):
-            # Detect if they converted because of one of our automated nudges
-            came_from_nudge = bool(
-                user_data.get("vault_nudge_24h_sent") or
-                user_data.get("vault_nudge_72h_sent")
-            )
-            col_user_verification.update_one(
-                {"user_id": user_id},
-                {"$set": {
-                    "grace_converted_to_vault": True,
-                    "grace_converted_at": now_local(),
-                    "grace_converted_via": user_data.get("grace_consumed_via", "UNKNOWN"),
-                    "converted_from_nudge": came_from_nudge,
-                }}
-            )
-            logger.info(
-                f"[GRACE→VAULT] User {user_id} converted: grace pass → vault member "
-                f"(nudge={'YES' if came_from_nudge else 'NO'})"
-            )
 
         # 🗑️ DELETE ALL BLOCKING MESSAGES (IN PROPER ORDER)
         messages_to_delete = []
@@ -174,6 +151,13 @@ async def handle_vault_join(event: ChatMemberUpdated):
             }}
         )
         
+        # ── 🤝 REFERRAL CONFIRMATION ── must NOT depend on the welcome DM succeeding:
+        # a referred user who blocked the bot still really joined, so the referrer earns it.
+        asyncio.create_task(
+            confirm_referral(user_id, user_name),
+            name=f"ref_confirm_{user_id}"
+        )
+
         # Send welcome message to user's DM
         try:
             if was_ever_verified:
@@ -232,13 +216,6 @@ async def handle_vault_join(event: ChatMemberUpdated):
             # Non-blocking: never delays welcome message or pending payload delivery.
             asyncio.create_task(deliver_vault_join_reward(user_id, user_name))
 
-            # ── 🤝 REFERRAL CONFIRMATION ── check + reward referrer if this user was referred ──
-            # Non-blocking: fires after vault join reward, completely independent.
-            asyncio.create_task(
-                confirm_referral(user_id, user_name),
-                name=f"ref_confirm_{user_id}"
-            )
-            
             # --- 🚀 AUTO-DELIVER PENDING PAYLOAD (Atomic — no duplicates) ---
             # Use find_one_and_update to atomically claim and clear the pending payload.
             # This guarantees the content is delivered exactly once even if multiple events fire.

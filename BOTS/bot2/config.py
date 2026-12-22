@@ -23,10 +23,18 @@ if sys.platform == "win32":
         pass
 
 # Suppress noisy library output, keep our prints/logs
+from logging.handlers import RotatingFileHandler  # noqa: E402
+
+os.makedirs("logs", exist_ok=True)
 logging.basicConfig(
     level=logging.WARNING,
     format="[BOT2] %(asctime)s %(levelname)s %(name)s: %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)],
+    handlers=[
+        logging.StreamHandler(sys.stdout),
+        # Persistent, size-capped log (5 MB × 5) — Bot 2 previously kept no log history at all
+        RotatingFileHandler(os.path.join("logs", "bot2.log"), maxBytes=5 * 1024 * 1024,
+                            backupCount=5, encoding="utf-8"),
+    ],
     force=True,
 )
 for _noisy in ("aiogram", "aiogram.event", "aiogram.dispatcher", "aiohttp", "asyncio"):
@@ -35,6 +43,7 @@ for _ultra_noisy in ("pymongo", "pymongo.client", "pymongo.pool", "pymongo.topol
     logging.getLogger(_ultra_noisy).setLevel(logging.CRITICAL)
 
 logger = logging.getLogger("bot2")
+logger.setLevel(logging.INFO)  # our own operational logs (backups, schedulers, broadcasts)
 
 # ==========================================
 # 🔐 ENVIRONMENT ISOLATION (PROD VS TEST)
@@ -122,17 +131,18 @@ def now_local() -> datetime:
 
 
 def safe_parse_dt(val: Any) -> datetime | None:
-    """Parse string or datetime to a naive datetime object safely."""
+    """Parse string or datetime to a naive LOCAL datetime safely (offsets are converted, not dropped)."""
     if val is None or val == "":
         return None
     if isinstance(val, datetime):
-        return val.replace(tzinfo=None) if val.tzinfo else val
+        return val.astimezone(_BOT2_TZ).replace(tzinfo=None) if val.tzinfo else val
     if isinstance(val, str):
         val_clean = val.strip()
         if not val_clean:
             return None
         try:
-            return datetime.fromisoformat(val_clean.replace("Z", "+00:00")).replace(tzinfo=None)
+            _dt = datetime.fromisoformat(val_clean.replace("Z", "+00:00"))
+            return _dt.astimezone(_BOT2_TZ).replace(tzinfo=None) if _dt.tzinfo else _dt
         except Exception:
             pass
         for fmt in (
@@ -214,4 +224,9 @@ async def retry_operation(operation, max_retries=3, base_delay=1.0, operation_na
 # ==========================================
 bot = Bot(token=BOT_TOKEN)       # Bot 2 - Admin interface
 bot_1 = Bot(token=BOT_1_TOKEN)   # Bot 1 - Message delivery
+
+# Never lose a message to a formatting error: resend as plain text / without effect
+from bot2.middlewares.telegram_safety import TelegramSafetyRequestMiddleware  # noqa: E402
+bot.session.middleware(TelegramSafetyRequestMiddleware())
+bot_1.session.middleware(TelegramSafetyRequestMiddleware())
 dp = Dispatcher(storage=MongoFSMStorage())

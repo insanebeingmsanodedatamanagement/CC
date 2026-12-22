@@ -141,7 +141,8 @@ def safe_parse_dt(val):
     if not val:
         return None
     if isinstance(val, datetime):
-        return val.replace(tzinfo=None) if val.tzinfo else val
+        # Convert aware values to local time instead of just dropping the offset
+        return val.astimezone(_BOT3_TZ).replace(tzinfo=None) if val.tzinfo else val
     if isinstance(val, str):
         val = val.strip()
         for fmt in (
@@ -163,7 +164,8 @@ def safe_parse_dt(val):
             except (ValueError, TypeError):
                 continue
         try:
-            return datetime.fromisoformat(val.replace("Z", "+00:00")).replace(tzinfo=None)
+            _dt = datetime.fromisoformat(val.replace("Z", "+00:00"))
+            return _dt.astimezone(_BOT3_TZ).replace(tzinfo=None) if _dt.tzinfo else _dt
         except Exception:
             pass
     return None
@@ -201,3 +203,8 @@ def _html_escape(text) -> str:
 # ==========================================
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MongoFSMStorage())
+
+# Resend as plain text when legacy Markdown/HTML fails to parse (instead of losing the message)
+from bot3.middlewares.telegram_safety import TelegramSafetyRequestMiddleware  # noqa: E402
+
+bot.session.middleware(TelegramSafetyRequestMiddleware())

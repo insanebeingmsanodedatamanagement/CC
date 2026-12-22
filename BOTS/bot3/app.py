@@ -13,8 +13,9 @@ from bot3.handlers import register_all_handlers
 from bot3.middlewares.admin_gate import Bot3AdminGateMiddleware
 from bot3.handlers.diagnosis_analytics import weekly_click_reset_scheduler, zero_click_content_scanner
 from bot3.handlers.tutorials_economy_power import content_drop_scheduler, daily_report_task, health_monitoring_task, reward_pool_health_scheduler, state_persistence_task, store_item_cleanup_scheduler
-from bot3.services.backup_engine import monthly_export_scheduler, weekly_backup_scheduler
+from bot3.services.backup_engine import weekly_backup_scheduler
 from bot3.services.core_services import ensure_unique_msa_code_index, find_latest_backup_file, health_monitor, reindex_all_ig_cc, repair_missing_duplicate_msa_codes, state_persistence
+
 
 async def health_check_endpoint(request):
     """Health check endpoint for uptime monitoring and hosting platforms"""
@@ -207,7 +208,7 @@ async def main():
             weekly_backup_scheduler(
                 bot_instance=bot,
                 bot_name="bot3",
-                owner_id=MASTER_ADMIN_ID,  # Bot3 uses MASTER_ADMIN_ID; OWNER_ID is 0
+                owner_id=MASTER_ADMIN_ID,  # backup reports go to the master admin
                 mongo_uri=MONGO_URI,
                 db_name=MONGO_DB_NAME,
                 backup_mongo_uri=_backup_uri,
@@ -217,24 +218,8 @@ async def main():
         )
         print("  ✅ Weekly backup → Backup Cluster (daily 23:59 UTC, month-end → GDrive, TTL 90 days)")
 
-    if monthly_export_scheduler:
-        _spawn(
-            monthly_export_scheduler(
-                bot_instance=bot,
-                bot_name="bot3",
-                owner_id=MASTER_ADMIN_ID,  # Bot3 uses MASTER_ADMIN_ID
-                mongo_uri=MONGO_URI,
-                db_name=MONGO_DB_NAME,
-                backup_mongo_uri=_backup_uri,
-                backup_db_name=_backup_db
-            ),
-            name="monthly_export_bot3"
-        )
-        print("  ✅ Monthly export → GDrive (triggered by weekly_backup_scheduler on last day of month)")
+    # Month-end Drive export runs inside weekly_backup_scheduler (no separate task needed).
 
-    # ⚠️ DEPRECATED: Old monthly backup (auto_backup_task) is disabled and replaced
-    # Startup backup check disabled — auto-backup runs on schedule (1st of month at 2 AM)
-    
     # ── Bot3 backup cluster health ping (every 6h) ──────────────────────────
     async def _bot3_backup_cluster_ping():
         """Ping MSANodeBackups every 6h — alert MASTER_ADMIN if down."""
@@ -430,7 +415,7 @@ async def main():
         if _WEBHOOK_URL:
             # ── WEBHOOK MODE (production) ───────────────────────────────────
             logger.info("🔄 Starting in WEBHOOK mode...")
-            await bot.delete_webhook(drop_pending_updates=True)
+            # set_webhook replaces any existing webhook; don't drop updates queued during a restart
             await bot.set_webhook(_WEBHOOK_URL, secret_token=WEBHOOK_SECRET_TOKEN)
             logger.info(f"✅ Webhook set: {_WEBHOOK_URL} (secret-token authenticated)")
             # Health server (with webhook route) started above via create_task
@@ -438,7 +423,7 @@ async def main():
         else:
             # ── POLLING MODE (local dev fallback) ──────────────────────────
             logger.info("ℹ️ No RENDER_EXTERNAL_URL — using polling (local dev mode)")
-            await bot.delete_webhook(drop_pending_updates=True)
+            await bot.delete_webhook(drop_pending_updates=False)
             await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         # Cleanup on shutdown

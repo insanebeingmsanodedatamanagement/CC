@@ -18,7 +18,7 @@ import zipfile
 
 from bot3.config import BACKUP_MONGO_DB_NAME, BACKUP_MONGO_URI, DISABLE_GDRIVE_IN_TEST, MONGO_DB_NAME, MONGO_URI, bot, logger, now_local
 from bot3.database import _bkp_db_b3, col_admins, col_banned_users, col_bot3_backups, col_bot3_bk_history, col_bot3_link_registry, col_bot3_restore_data, col_ig_content, col_logs, col_pdfs, col_settings, col_user_activity, db
-from bot3.services.backup_engine import _BOT3_GDRIVE_FOLDER_ID, _backup_mongo_client, _export_bot_collections, _gdrive_file_exists, _gdrive_get_or_create_folder, _gdrive_get_week_label, _gdrive_upload_bytes, _get_gdrive_service, force_backup_to_cluster
+from bot3.services.backup_engine import _BOT3_GDRIVE_FOLDER_ID, _backup_mongo_client, _unpack_snapshot, _export_bot_collections, _gdrive_file_exists, _gdrive_get_or_create_folder, _gdrive_get_week_label, _gdrive_upload_bytes, _get_gdrive_service, force_backup_to_cluster
 from bot3.services.core_services import BackupStates, Bot3BackupStates, check_authorization, format_datetime_12h, get_backup_menu, log_user_action
 
 router = Router(name="bot3_backup")
@@ -551,7 +551,7 @@ async def bot3_dl_backup_month_chosen(message: types.Message, state: FSMContext)
                 if not doc: continue
                 dt = doc.get("backup_date")
                 if not dt: continue
-                c_data = doc.get("data", {})
+                c_data = _unpack_snapshot(doc)
                 w    = min((dt.day - 1) // 7 + 1, 5)
                 path = f"{dt.strftime('%Y')}/{dt.strftime('%B')}/Week {w}/{dt.strftime('%Y-%m-%d_%A')}.json"
                 out  = {cn: (cd.get("documents", []) if isinstance(cd, dict) else cd)
@@ -1190,7 +1190,7 @@ async def bot3_gdrive_execute_upload(message: types.Message, state: FSMContext, 
                 if not doc: continue
                 dt = doc.get("backup_date")
                 if not dt: continue
-                c_data = doc.get("data", {})
+                c_data = _unpack_snapshot(doc)
                 w      = min((dt.day - 1) // 7 + 1, 5)
                 path   = f"{dt.strftime('%Y')}/{dt.strftime('%B')}/Week {w}/{dt.strftime('%Y-%m-%d_%A')}.json"
                 out    = {cn: (cd.get("documents", []) if isinstance(cd, dict) else cd)

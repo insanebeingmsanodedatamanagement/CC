@@ -4,7 +4,7 @@ from typing import Awaitable
 from aiogram import BaseMiddleware
 from typing import Callable
 from typing import Dict
-from aiogram.types import TelegramObject
+from aiogram.types import CallbackQuery, TelegramObject
 import time
 
 from bot1.config import OWNER_ID, _BAN_CACHE_TTL_SECS, _ban_cache
@@ -42,9 +42,10 @@ class BanGateMiddleware(BaseMiddleware):
                         pass
                     else:
                         # Permanent ban: hard drop — no response, no bypass
-                        if hasattr(event, "answer") and callable(event.answer):
+                        # Silently close the button spinner; never reply to messages
+                        if isinstance(event, CallbackQuery):
                             try:
-                                await event.answer() # type: ignore
+                                await event.answer()
                             except Exception:
                                 pass
                         return  # Do NOT call handler under any circumstances

@@ -18,7 +18,7 @@ from bot1.config import (
     MONGO_DB_NAME,
     MONGO_URI,
     health_stats,
-    now_local,
+    now_local,  # noqa: F401  (re-exported for callers)
 )
 
 logger = logging.getLogger(__name__)
@@ -284,12 +284,12 @@ def init_database_indexes():
             unique=True,
             name="unique_user_item_click"
         )
-        # ── Grace funnel indexes (vault nudge scheduler performance at scale) ──
-        _safe_create_index(col_user_verification, "grace_consumed_at", name="grace_consumed_at_idx")
-        _safe_create_index(col_user_verification, 
-            [("grace_consumed", 1), ("vault_joined", 1), ("grace_consumed_at", 1)],
-            name="grace_funnel_compound"
-        )
+        # Legacy free-pass ("grace") system removed — drop its now-unused indexes
+        for _legacy_idx in ("grace_consumed_at_idx", "grace_funnel_compound"):
+            try:
+                col_user_verification.drop_index(_legacy_idx)
+            except Exception:
+                pass
         _safe_create_index(col_user_verification, "vault_nudge_2h_sent",  name="nudge_2h_idx",  sparse=True)
         _safe_create_index(col_user_verification, "vault_nudge_12h_sent", name="nudge_12h_idx", sparse=True)
         _safe_create_index(col_referrals, [("referrer_id", 1), ("status", 1), ("confirmed_at", -1)], name="leaderboard_compound")
@@ -356,23 +356,6 @@ def init_database_indexes():
         logger.info("✅ Ticket TTL cleared — tickets are permanent, no auto-deletion")
     except Exception as ttl_err:
         logger.warning(f"⚠️ Ticket TTL drop warning: {ttl_err}")
-
-    # ── Startup orphan cleanup: fix grace docs missing grace_consumed_at ──────────────
-    try:
-        _orphan_result = col_user_verification.update_many(
-            {
-                "grace_consumed": True,
-                "$or": [
-                    {"grace_consumed_at": {"$exists": False}},
-                    {"grace_consumed_at": None},
-                ]
-            },
-            {"$set": {"grace_consumed_at": now_local()}}  # Set to now so scheduler picks them up
-        )
-        if _orphan_result.modified_count:
-            logger.info(f"✅ Patched {_orphan_result.modified_count} orphan grace docs (missing grace_consumed_at)")
-    except Exception as _orp_err:
-        logger.warning(f"⚠️ Orphan grace patch warning: {_orp_err}")
 
     # ── Partial unique: prevent duplicate open tickets per user ──────────
     try:

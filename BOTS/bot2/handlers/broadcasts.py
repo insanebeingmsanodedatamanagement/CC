@@ -14,7 +14,7 @@ import asyncio
 import html
 
 from bot2.config import bot, bot_1, format_datetime, now_local
-from bot2.database import col_banned_users, col_bot1_settings, col_broadcasts, col_msa_ids, col_offline_log, col_referrals, col_support_tickets, col_suspended_features, col_user_tracking, col_user_verification, db
+from bot2.database import col_banned_users, col_bot1_settings, col_broadcasts, col_msa_ids, col_offline_log, col_referrals, col_support_tickets, col_suspended_features, col_user_tracking, col_user_verification
 from bot2.handlers.power_tools import sched_bc_menu_start
 from bot2.handlers.shoot import get_shoot_menu
 from bot2.services.core_services import AdminStates, BroadcastStates, BroadcastWithButtonsStates, CATEGORY_MAP, FindStates, PowerStates, ShootStates, SupportStates, _format_broadcast_msg, _preview_cap, _split_text, format_full_broadcast_details, get_admin_menu, get_bot1_settings_menu, get_broadcast_menu, get_broadcast_type_menu, get_category_menu, get_category_prompt_text, get_main_menu, get_next_broadcast_id, get_send_broadcast_submenu, get_support_management_menu, get_target_users_for_category, has_permission, is_admin, is_broadcast_test_mode_on, reindex_broadcasts, set_broadcast_test_mode, set_locked_test_target
@@ -489,6 +489,19 @@ async def process_direct_broadcast(message: types.Message, state: FSMContext):
     await message.answer(preview, reply_markup=confirm_kb, parse_mode="Markdown")
 
 
+_BROADCAST_LOCK = asyncio.Lock()  # one immediate broadcast at a time
+
+
+def _broadcast_message_ids(broadcast: dict) -> dict:
+    """{user_id: message_id} for edit/delete — immediate broadcasts store `message_ids`,
+    scheduled ones (before this fix) only stored `sent_logs`."""
+    ids = dict(broadcast.get("message_ids") or {})
+    if not ids:
+        ids = {str(lg["user_id"]): lg["msg_id"] for lg in (broadcast.get("sent_logs") or [])
+               if lg.get("user_id") and lg.get("msg_id")}
+    return ids
+
+
 @router.message(BroadcastStates.confirming_send, ~F.text.startswith("/"))
 async def confirm_direct_broadcast(message: types.Message, state: FSMContext):
     """Execute direct broadcast after confirmation"""
@@ -502,34 +515,27 @@ async def confirm_direct_broadcast(message: types.Message, state: FSMContext):
         return
         
     data = await state.get_data()
+    # Leave the confirm step IMMEDIATELY: a second "CONFIRM SEND" tap while this one is
+    # still delivering used to start a second full broadcast to every user.
+    await state.clear()
+    if _BROADCAST_LOCK.locked():
+        await message.answer("⏳ A broadcast is already being delivered — please wait for it to finish.")
+        return
+    await _BROADCAST_LOCK.acquire()
+    try:
+        await _deliver_direct_broadcast(message, state, data)
+    finally:
+        _BROADCAST_LOCK.release()
+
+
+async def _deliver_direct_broadcast(message: types.Message, state: FSMContext, data: dict):
     category = data.get("category", "ALL")
     message_text = data.get("message_text", "")
     media_type = data.get("media_type")
     file_id = data.get("file_id")
     
-    # Re-calculate target users to be safe
-    _active_vault_ids = {u["user_id"] for u in col_user_verification.find({"vault_joined": True}, {"user_id": 1})}
-    if category == "ALL" or category == "VAULT (FOMO DROP)":
-        target_users = [{"user_id": uid} for uid in _active_vault_ids]
-    elif category == "GRACE (UNCONSUMED)":
-        grace_docs = list(col_user_verification.find({"grace_allowed": True, "grace_consumed": {"$ne": True}}, {"user_id": 1}))
-        target_users = [u for u in grace_docs if u["user_id"] in _active_vault_ids]
-    elif category == "HIGH_CREDIT":
-        _high_credit_ids = {u["user_id"] for u in db["bot1_msa_credits"].find({"balance": {"$gte": 100}}, {"user_id": 1})}
-        target_users = [{"user_id": uid} for uid in _high_credit_ids if uid in _active_vault_ids]
-    elif category == "AT_RISK":
-        from datetime import timedelta as _td
-        _cutoff = now_local() - _td(days=14)
-        _risk_docs = list(col_user_verification.find({"vault_joined": True, "last_content_access_at": {"$lt": _cutoff}}, {"user_id": 1}))
-        target_users = [u for u in _risk_docs if u["user_id"] in _active_vault_ids]
-    elif category == "NEW_THIS_WEEK":
-        from datetime import timedelta as _td
-        _week_ago = now_local() - _td(days=7)
-        _new_ids = {u["user_id"] for u in col_msa_ids.find({"allocated_at": {"$gte": _week_ago}}, {"user_id": 1})}
-        target_users = [{"user_id": uid} for uid in _new_ids if uid in _active_vault_ids]
-    else:
-        tracking_docs = list(col_user_tracking.find({"source": category}, {"user_id": 1}))
-        target_users = [u for u in tracking_docs if u["user_id"] in _active_vault_ids]
+    # Single shared resolver: vault members only; banned / suspended / blocked excluded
+    target_users = get_target_users_for_category(category)
         
     broadcast_id, index = get_next_broadcast_id()
     
@@ -1356,7 +1362,7 @@ async def process_edit_confirm(message: types.Message, state: FSMContext):
         await state.clear()
         return
     
-    message_ids = broadcast.get("message_ids", {})
+    message_ids = _broadcast_message_ids(broadcast)
     new_text = update_data.get("message_text", "")
     message_type = update_data.get("message_type", "text")
 
@@ -1783,7 +1789,7 @@ async def confirm_delete_broadcast(message: types.Message, state: FSMContext):
         
         if broadcast:
             # Delete messages from users
-            message_ids = broadcast.get("message_ids", {})
+            message_ids = _broadcast_message_ids(broadcast)
             total_msgs = len(message_ids)
             processed_msgs = 0
             print(f"📤 Deleting {total_msgs} messages for broadcast {broadcast_id}...")
@@ -1901,7 +1907,7 @@ async def handle_back_button(message: types.Message, state: FSMContext):
         cat_kb = ReplyKeyboardMarkup(
             keyboard=[
                 [KeyboardButton(text="ALL"), KeyboardButton(text="VAULT (FOMO DROP)")],
-                [KeyboardButton(text="GRACE (UNCONSUMED)"), KeyboardButton(text="HIGH_CREDIT")],
+                [KeyboardButton(text="HIGH_CREDIT")],
                 [KeyboardButton(text="AT_RISK"), KeyboardButton(text="NEW_THIS_WEEK")],
                 [KeyboardButton(text="❌ CANCEL")],
             ],
@@ -1965,7 +1971,6 @@ async def handle_back_button(message: types.Message, state: FSMContext):
         cat_kb = ReplyKeyboardMarkup(
             keyboard=[
                 [KeyboardButton(text="ALL"), KeyboardButton(text="VAULT (FOMO DROP)")],
-                [KeyboardButton(text="GRACE (UNCONSUMED)")],
                 [KeyboardButton(text="❌ CANCEL")],
             ],
             resize_keyboard=True
@@ -2782,37 +2787,8 @@ async def process_send_broadcast(message: types.Message, state: FSMContext):
     media_type = broadcast.get('media_type')
     file_id = broadcast.get('file_id')
     
-    # STRICTLY RESTRICT BROADCASTS TO ACTIVE VAULT MEMBERS
-    # Find active vault members first, then intersect with category requirements.
-    _active_vault_ids = {u["user_id"] for u in col_user_verification.find({"vault_joined": True}, {"user_id": 1})}
-
-    if category == "ALL" or category == "VAULT (FOMO DROP)":
-        target_users = [{"user_id": uid} for uid in _active_vault_ids]
-    elif category == "GRACE (UNCONSUMED)":
-        grace_docs = list(col_user_verification.find(
-            {"grace_allowed": True, "grace_consumed": {"$ne": True}},
-            {"user_id": 1}
-        ))
-        target_users = [u for u in grace_docs if u["user_id"] in _active_vault_ids]
-    elif category == "HIGH_CREDIT":
-        _high_credit_ids = {u["user_id"] for u in db["bot1_msa_credits"].find({"balance": {"$gte": 100}}, {"user_id": 1})}
-        target_users = [{"user_id": uid} for uid in _high_credit_ids if uid in _active_vault_ids]
-    elif category == "AT_RISK":
-        from datetime import timedelta as _td
-        _cutoff = now_local() - _td(days=14)
-        _risk_docs = list(col_user_verification.find(
-            {"vault_joined": True, "last_content_access_at": {"$lt": _cutoff}},
-            {"user_id": 1}
-        ))
-        target_users = [u for u in _risk_docs if u["user_id"] in _active_vault_ids]
-    elif category == "NEW_THIS_WEEK":
-        from datetime import timedelta as _td
-        _week_ago = now_local() - _td(days=7)
-        _new_ids = {u["user_id"] for u in col_msa_ids.find({"allocated_at": {"$gte": _week_ago}}, {"user_id": 1})}
-        target_users = [{"user_id": uid} for uid in _new_ids if uid in _active_vault_ids]
-    else:
-        tracking_docs = list(col_user_tracking.find({"source": category}, {"user_id": 1}))
-        target_users = [u for u in tracking_docs if u["user_id"] in _active_vault_ids]
+    # Single shared resolver: vault members only; banned / suspended / blocked excluded
+    target_users = get_target_users_for_category(category)
 
     
     if not target_users:

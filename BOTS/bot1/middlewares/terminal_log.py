@@ -6,9 +6,38 @@ from typing import Callable
 from typing import Dict
 from aiogram.types import TelegramObject
 import asyncio
+import time
 
 from bot1.config import now_local
-from bot1.database import col_live_logs
+from bot1.database import col_live_logs, col_user_verification
+
+_LAST_SEEN_THROTTLE_SECS = 600   # at most one activity write per user per 10 minutes
+_last_seen_written: dict[int, float] = {}
+
+
+def _touch_last_seen_sync(user_id: int) -> None:
+    try:
+        col_user_verification.update_one(
+            {"user_id": user_id},
+            # Real activity: refresh last_seen and re-arm the 14-day re-engagement nudge
+            {"$set": {"last_seen": now_local()}, "$unset": {"vault_reengagement_sent": ""}},
+        )
+    except Exception:
+        pass
+
+
+def touch_last_seen(user_id: int) -> None:
+    """Record user activity (throttled, off the event loop). Feeds inactivity-based schedulers."""
+    now_ts = time.monotonic()
+    if now_ts - _last_seen_written.get(user_id, -_LAST_SEEN_THROTTLE_SECS) < _LAST_SEEN_THROTTLE_SECS:
+        return
+    if len(_last_seen_written) > 50_000:
+        _last_seen_written.clear()
+    _last_seen_written[user_id] = now_ts
+    try:
+        asyncio.get_running_loop().run_in_executor(None, _touch_last_seen_sync, user_id)
+    except RuntimeError:
+        _touch_last_seen_sync(user_id)
 
 class Bot1TerminalMiddleware(BaseMiddleware):
     """Intercepts every message and logs it to shared MongoDB live_terminal_logs collection."""
@@ -23,6 +52,7 @@ class Bot1TerminalMiddleware(BaseMiddleware):
         user = getattr(msg, 'from_user', None)
         text = getattr(msg, 'text', None) or getattr(msg, 'caption', None) or "[media]"
         if user and user.id:
+            touch_last_seen(user.id)
             try:
                 # Trim long messages
                 display_text = text[:60] + "..." if len(text) > 60 else text

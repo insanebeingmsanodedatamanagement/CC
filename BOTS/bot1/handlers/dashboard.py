@@ -314,7 +314,7 @@ _DASHBOARD_ACTIVE_MSGS: dict = {}
 @router.message(F.text == "💎 JOIN MSA VAULT — FREE")
 @rate_limit(2.0)
 async def handle_join_vault_button(message: types.Message):
-    """Handle the persistent 'JOIN MSA VAULT — FREE' reply keyboard button shown after grace delivery."""
+    """Handle the legacy 'JOIN MSA VAULT — FREE' reply keyboard button (older keyboards may still show it)."""
     user_id = message.from_user.id
     user_name = message.from_user.first_name or "User"
 
@@ -432,7 +432,7 @@ async def dashboard(message: types.Message):
 
         # ── Referral stats for dashboard ──────────────────────────────
         ref_confirmed = col_referrals.count_documents({"referrer_id": user_id, "status": "confirmed"})
-        ref_pending   = col_referrals.count_documents({"referrer_id": user_id, "status": "pending"})
+        ref_pending   = col_referrals.count_documents({"referrer_id": user_id, "status": {"$in": ["pending", "holding"]}})
         referral_stats = {
             "confirmed": ref_confirmed,
             "pending":   ref_pending,
@@ -526,7 +526,7 @@ async def ann_page_callback(callback: types.CallbackQuery):
         msa_credits = _get_msa_credits(uid)
         referral_stats = {
             "confirmed": col_referrals.count_documents({"referrer_id": uid, "status": "confirmed"}),
-            "pending":   col_referrals.count_documents({"referrer_id": uid, "status": "pending"}),
+            "pending":   col_referrals.count_documents({"referrer_id": uid, "status": {"$in": ["pending", "holding"]}}),
             "link":      make_bot_link(f"ref_{uid}"),
         }
 

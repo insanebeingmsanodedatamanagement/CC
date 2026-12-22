@@ -294,6 +294,11 @@ async def process_remove_admin_id(message: types.Message, state: FSMContext):
             parse_mode="Markdown"
         )
         return
+    # Non-master admins may never modify themselves or the master admin
+    # (an 'admins' permission holder could otherwise grant itself 'all').
+    if message.from_user.id != MASTER_ADMIN_ID and user_id in (message.from_user.id, MASTER_ADMIN_ID):
+        await message.answer("⛔ Only the master admin can change this admin.")
+        return
     
     # Check if admin exists
     admin_doc = col_admins.find_one({"user_id": user_id})
@@ -508,6 +513,11 @@ async def process_permission_admin_id(message: types.Message, state: FSMContext)
         user_id = _parse_admin_uid(message.text)
     except (ValueError, IndexError):
         await message.answer("⚠️ Invalid User ID.")
+        return
+    # Non-master admins may never modify themselves or the master admin
+    # (an 'admins' permission holder could otherwise grant itself 'all').
+    if message.from_user.id != MASTER_ADMIN_ID and user_id in (message.from_user.id, MASTER_ADMIN_ID):
+        await message.answer("⛔ Only the master admin can change this admin.")
         return
 
     admin_doc = col_admins.find_one({"user_id": user_id})
@@ -904,6 +914,11 @@ async def process_role_admin_id(message: types.Message, state: FSMContext):
     except (ValueError, IndexError):
         await message.answer("⚠️ Invalid selection.")
         return
+    # Non-master admins may never modify themselves or the master admin
+    # (an 'admins' permission holder could otherwise grant itself 'all').
+    if message.from_user.id != MASTER_ADMIN_ID and user_id in (message.from_user.id, MASTER_ADMIN_ID):
+        await message.answer("⛔ Only the master admin can change this admin.")
+        return
 
     admin_doc = col_admins.find_one({"user_id": user_id})
     if not admin_doc:
@@ -1058,6 +1073,11 @@ async def process_role_selection(message: types.Message, state: FSMContext):
             user_id = _parse_admin_uid(message.text)
         except (ValueError, IndexError):
             await message.answer("⚠️ Invalid selection.")
+            return
+        # Non-master admins may never modify themselves or the master admin
+        # (an 'admins' permission holder could otherwise grant itself 'all').
+        if message.from_user.id != MASTER_ADMIN_ID and user_id in (message.from_user.id, MASTER_ADMIN_ID):
+            await message.answer("⛔ Only the master admin can change this admin.")
             return
 
         if ban_action == "ban":
@@ -1509,6 +1529,11 @@ async def process_lock_admin_selection(message: types.Message, state: FSMContext
         user_id = _parse_admin_uid(message.text)
     except (ValueError, IndexError):
         await message.answer("⚠️ Invalid selection.")
+        return
+    # Non-master admins may never modify themselves or the master admin
+    # (an 'admins' permission holder could otherwise grant itself 'all').
+    if message.from_user.id != MASTER_ADMIN_ID and user_id in (message.from_user.id, MASTER_ADMIN_ID):
+        await message.answer("⛔ Only the master admin can change this admin.")
         return
     
     # Prevent modifying Master Admin

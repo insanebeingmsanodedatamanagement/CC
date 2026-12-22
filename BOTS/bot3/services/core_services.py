@@ -878,6 +878,13 @@ class StoreStates(StatesGroup):
     viewing_detail         = State()   # LIST: full-detail view of a single reward
 
 
+class ScheduleStates(StatesGroup):
+    waiting_for_pdf     = State()   # SCHEDULE: PDF index / MSA code
+    waiting_for_ig      = State()   # SCHEDULE: IG CC code / number
+    waiting_for_time    = State()   # SCHEDULE: go-live date/time
+    release_select      = State()   # VIEW: pick a scheduled item to release now
+
+
 class AnalyticsStates(StatesGroup):
     viewing_analytics = State()
     viewing_category = State()
@@ -1671,7 +1678,7 @@ def get_pdf_menu():
     keyboard = [
         [KeyboardButton(text="➕ ADD PDF"), KeyboardButton(text="✏️ EDIT PDF")],
         [KeyboardButton(text="🗑️ DELETE PDF"), KeyboardButton(text="📋 LIST PDF")],
-        [KeyboardButton(text="⬅️ BACK TO ADD MENU")]
+        [KeyboardButton(text="⏰ SCHEDULED DROPS"), KeyboardButton(text="⬅️ BACK TO ADD MENU")]
     ]
     return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
 
@@ -1920,7 +1927,18 @@ def get_ig_menu():
     keyboard = [
         [KeyboardButton(text="➕ ADD IG"), KeyboardButton(text="✏️ EDIT IG")],
         [KeyboardButton(text="🗑️ DELETE IG"), KeyboardButton(text="📎 ADD AFFILIATE")],
-        [KeyboardButton(text="📋 LIST IG"), KeyboardButton(text="⬅️ BACK TO ADD MENU")]
+        [KeyboardButton(text="📋 LIST IG"), KeyboardButton(text="⏰ SCHEDULED DROPS")],
+        [KeyboardButton(text="⬅️ BACK TO ADD MENU")]
+    ]
+    return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
+
+
+def get_schedule_menu():
+    """Scheduled content drops submenu (content stays hidden in Bot 1 until it goes live)."""
+    keyboard = [
+        [KeyboardButton(text="⏰ SCHEDULE PDF"), KeyboardButton(text="⏰ SCHEDULE IG")],
+        [KeyboardButton(text="📋 VIEW SCHEDULED")],
+        [KeyboardButton(text="⬅️ BACK TO ADD MENU")]
     ]
     return ReplyKeyboardMarkup(keyboard=keyboard, resize_keyboard=True)
 

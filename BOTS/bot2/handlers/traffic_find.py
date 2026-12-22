@@ -580,14 +580,14 @@ async def _fetch_funnel_data() -> dict:
     """
     col = col_user_verification
     total_users     = col.count_documents({})
-    grace_claimed   = col.count_documents({"grace_consumed": True})
+    grace_claimed   = col.count_documents({"initial_source": {"$exists": True}})  # clicked a content link
     vault_members   = col.count_documents({"vault_joined": True})
     nudge_24h_sent  = col.count_documents({"vault_nudge_24h_sent": True})
     nudge_72h_sent  = col.count_documents({"vault_nudge_72h_sent": True})
     converted_nudge = col.count_documents({"converted_from_nudge": True})
     left_vault      = col.count_documents({"vault_left_at": {"$exists": True, "$ne": None}})
     archived_90     = col.count_documents({"is_archived": True})
-    never_claimed   = col.count_documents({"grace_consumed": {"$ne": True}})
+    never_claimed   = col.count_documents({"initial_source": {"$exists": False}})
 
     from datetime import timedelta
     now = now_local()
@@ -605,7 +605,7 @@ async def _fetch_funnel_data() -> dict:
     })
 
     unconverted     = col.count_documents({
-        "grace_consumed": True,
+        "initial_source": {"$exists": True},
         "vault_joined": {"$ne": True}
     })
 
@@ -867,13 +867,13 @@ async def vault_funnel_handler(message: types.Message):
 
             "📥 **STAGE 1 — ACQUISITION**\n"
             f"   └─ Total users in system   : {f['total_users']:,}\n"
-            f"   └─ Claimed free resource   : {f['grace_claimed']:,}  ({_pct(f['grace_claimed'], f['total_users'])})\n"
-            f"   └─ Never claimed anything  : {f['never_claimed']:,}\n\n"
+            f"   └─ Clicked a content link  : {f['grace_claimed']:,}  ({_pct(f['grace_claimed'], f['total_users'])})\n"
+            f"   └─ Never clicked a link    : {f['never_claimed']:,}\n\n"
 
             "🏦 **STAGE 2 — VAULT CONVERSION**\n"
             f"   └─ Currently in Vault      : {f['vault_members']:,}\n"
             f"   └─ Claimed but NOT joined  : {f['unconverted']:,}\n"
-            f"   └─ Claim → Vault rate      : {f['claim_to_vault_rate']:.1f}%\n"
+            f"   └─ Click → Vault rate      : {f['claim_to_vault_rate']:.1f}%\n"
             f"   {_bar(f['claim_to_vault_rate'])}  {f['claim_to_vault_rate']:.1f}%\n\n"
 
             "📬 **STAGE 3 — NUDGE PIPELINE**\n"
@@ -891,7 +891,7 @@ async def vault_funnel_handler(message: types.Message):
 
             "━━━━━━━━━━━━━━━━━━━━━━\n"
             "📊 **FUNNEL SUMMARY**\n\n"
-            f"   🎯 Claim → Vault rate   : **{f['claim_to_vault_rate']:.1f}%**\n"
+            f"   🎯 Click → Vault rate   : **{f['claim_to_vault_rate']:.1f}%**\n"
             f"   💬 Nudge → Vault rate   : **{f['nudge_conversion']:.1f}%**\n"
             f"   🚪 Left vault           : **{f['left_vault']:,}** users\n"
             f"   🗃️ Archived (90d)       : **{f['archived_90']:,}** users\n\n"

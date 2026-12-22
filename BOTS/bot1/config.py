@@ -173,6 +173,16 @@ if _missing:
     sys.exit(1)
 
 
+# Inline URL buttons with an empty URL make Telegram reject the WHOLE message (content
+# delivery included). Never let a missing social link break the bot — fall back safely.
+if not YOUTUBE_LINK:
+    YOUTUBE_LINK = CHANNEL_LINK
+    print("WARNING: YOUTUBE_LINK not set — YouTube buttons fall back to CHANNEL_LINK")
+if not INSTAGRAM_LINK:
+    INSTAGRAM_LINK = CHANNEL_LINK
+    print("WARNING: INSTAGRAM_LINK not set — Instagram buttons fall back to CHANNEL_LINK")
+
+
 REPORT_TIMEZONE = os.getenv("REPORT_TIMEZONE", "Asia/Kolkata")  # Change via env var
 
 
@@ -206,6 +216,12 @@ def normalize_local_dt(val: Any) -> datetime | None:
     """Convert naive-local, aware-UTC, or ISO string datetime into naive local TZ datetime for safe comparison."""
     if val is None or val == "":
         return None
+    if isinstance(val, str):
+        # ISO strings may carry an offset ("Z" / "+00:00"): convert to local TZ, don't just drop it
+        try:
+            val = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return safe_parse_dt(val)
     if isinstance(val, datetime):
         if val.tzinfo is not None:
             return val.astimezone(TZ).replace(tzinfo=None)
@@ -227,7 +243,7 @@ def safe_parse_dt(val: Any) -> datetime | None:
             return datetime.fromisoformat(val_clean.replace("Z", "+00:00")).replace(tzinfo=None)
         except Exception:
             pass
-        for fmt in ("%Y-%m-%dT%H:%M:%S.%", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S.%", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+        for fmt in ("%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
             try:
                 return datetime.strptime(val_clean, fmt)
             except Exception:
@@ -369,6 +385,12 @@ logging.getLogger("pymongo.topology").setLevel(logging.CRITICAL)
 
 
 bot = Bot(token=BOT_TOKEN)
+
+
+# Session-level safety net: re-sends as plain text on "can't parse entities" and
+# drops rejected message effects, so no outgoing message is ever silently lost.
+from bot1.middlewares.telegram_safety import TelegramSafetyRequestMiddleware  # noqa: E402
+bot.session.middleware(TelegramSafetyRequestMiddleware())
 
 
 dp = Dispatcher(storage=MongoFSMStorage())

@@ -157,7 +157,7 @@ async def global_error_handler(update: types.Update, exception: Exception) -> bo
 
         error_type = type(exception).__name__
         error_msg = str(exception)
-        tb = traceback.format_exc()
+        tb = "".join(traceback.format_exception(type(exception), exception, exception.__traceback__))
 
         logger.error(f"❌ Unhandled {error_type}: {error_msg}\n{str(tb)[:800]}")
 
@@ -167,6 +167,8 @@ async def global_error_handler(update: types.Update, exception: Exception) -> bo
                 return True  # Harmless, don't alert owner
             if "message to delete not found" in error_msg.lower():
                 return True
+            if "query is too old" in error_msg.lower():
+                return True  # user tapped a stale inline button — nothing to heal
 
         # Attempt healing
         healed = await auto_heal(error_type, exception, {"update": update})

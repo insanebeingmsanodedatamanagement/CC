@@ -8,10 +8,12 @@ from datetime import timedelta
 import asyncio
 import time
 
-from bot2.config import BACKUP_MONGO_URI, MASTER_ADMIN_ID, MONGO_DB_NAME, MONGO_URI, bot, now_local
+from bot2.config import BACKUP_MONGO_URI, MASTER_ADMIN_ID, MONGO_DB_NAME, MONGO_URI, bot, logger, now_local
 from bot2.database import client, col_banned_users, col_bot1_backups, col_bot2_backups, col_broadcasts, col_msa_ids, col_permanently_banned_msa, col_support_tickets, col_suspended_features, col_user_tracking, col_user_verification, db
 from bot2.services.backup_engine import _backup_mongo_client
 from bot2.services.core_services import bot2_health, get_mongo_storage_stats
+
+from bot2.services.once import claim_once
 
 router = Router(name="bot2_reports_guides")
 
@@ -290,7 +292,7 @@ async def schedule_storage_alerts():
     """
     Check MongoDB storage every 6 hours.
     Sends Telegram alert to master admin when storage crosses 60 / 75 / 85 / 95%.
-    Alerts reset daily so you get one reminder per threshold per day.
+    Each level alerts at most once per week (persisted — restarts don't re-alert).
     """
     _alerted: set = set()
     _alerted_date = None
@@ -311,7 +313,10 @@ async def schedule_storage_alerts():
                     (75, "🟡", "Plan ahead — delete old data or upgrade soon"),
                     (60, "📊", "MongoDB is over half full — keep an eye on it"),
                 ]:
-                    if pct >= threshold and threshold not in _alerted:
+                    _iso = now_local().isocalendar()
+                    if pct >= threshold and threshold not in _alerted and claim_once(
+                        f"storage_alert:{threshold}:{_iso[0]}-W{_iso[1]:02d}"
+                    ):
                         _alerted.add(threshold)
                         await bot.send_message(
                             MASTER_ADMIN_ID,
@@ -345,14 +350,15 @@ async def schedule_weekly_growth_report():
         try:
             now = now_local()
             # weekday(): Monday = 0
-            days_until_monday = (7 - now.weekday()) % 7 or 7
-            next_run = now.replace(hour=9, minute=0, second=0, microsecond=0) + timedelta(days=days_until_monday)
-            wait_secs = (next_run - now).total_seconds()
-            await asyncio.sleep(max(wait_secs, 60))
+            # Next Monday 09:00 — TODAY if it's Monday before 09:00 ("% 7 or 7" skipped a week)
+            next_run = now.replace(hour=9, minute=0, second=0, microsecond=0) + timedelta(days=(7 - now.weekday()) % 7)
+            if next_run <= now:
+                next_run += timedelta(days=7)
+            await asyncio.sleep(max((next_run - now).total_seconds(), 60))
 
             now = now_local()
             week_key = f"{now.isocalendar()[0]}_W{now.isocalendar()[1]}"
-            if week_key in _sent_weeks:
+            if week_key in _sent_weeks or not claim_once(f"weekly_growth:{week_key}"):
                 await asyncio.sleep(3600)
                 continue
 
@@ -514,7 +520,7 @@ async def schedule_daily_reports():
             elif now.hour == 20 and now.minute >= 40 and now.minute < 55:
                 current_slot = f"{now.date()}_PM"
 
-            if current_slot and current_slot not in sent_times:
+            if current_slot and current_slot not in sent_times and claim_once(f"daily_report:{current_slot}"):
                 print(f"📊 [DAILY REPORT] Sending {current_slot} report...")
                 try:
                     report_text = await generate_daily_report(page=1)
@@ -528,7 +534,8 @@ async def schedule_daily_reports():
                     today_str = str(now.date())
                     sent_times = {s for s in sent_times if today_str in s}
                 except Exception as e:
-                    print(f"❌ [DAILY REPORT] Failed to send {current_slot}: {e}")
+                    logger.error(f"[DAILY REPORT] Failed to send {current_slot}: {e}")
+                    sent_times.add(current_slot)  # claimed; don't spin on it this window
 
             await asyncio.sleep(60)  # Check every minute for precision
 

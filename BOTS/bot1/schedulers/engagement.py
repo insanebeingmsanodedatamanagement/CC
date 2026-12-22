@@ -1,15 +1,17 @@
 """Bot 1 module: `bot1.schedulers.engagement`."""
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramRetryAfter
+from pymongo.errors import DuplicateKeyError
 import asyncio
 from datetime import datetime
 import html
 from datetime import timedelta
 
-from bot1.config import TZ, _escape_md, bot, logger, now_local, safe_parse_dt
+from bot1.config import TZ, _escape_md, bot, logger, normalize_local_dt, now_local
 from bot1.database import col_banned_users, col_msa_credits, col_msa_ids, col_referrals, col_reviews, col_store_items, col_user_verification, db
 from bot1.middlewares.terminal_log import log_to_terminal
 from bot1.services.content_delivery import get_vault_member_count_async
+from bot1.services.audience import is_banned
 from bot1.services.credits import _CREDITS_LEDGER_MAX, _award_msa_credits, get_economy_settings
 
 async def credit_expiry_warning_scheduler():
@@ -22,6 +24,9 @@ async def credit_expiry_warning_scheduler():
     """
     while True:
         try:
+            if is_quiet_hours():
+                await asyncio.sleep(1800)  # notices never go out at night; retry in 30 min
+                continue
             now = now_local()
             warn_cutoff   = now - timedelta(days=150)
             expire_cutoff = now - timedelta(days=180)
@@ -36,15 +41,18 @@ async def credit_expiry_warning_scheduler():
             for doc in expired_docs:
                 uid, bal = doc["user_id"], doc.get("balance", 0)
                 try:
-                    # Zero out balance + stamp flag
-                    col_msa_credits.update_one(
-                        {"user_id": uid},
+                    # Zero out balance + stamp flag — guarded so credits earned since the
+                    # scan (last_earned_at moved forward) are never wiped.
+                    _res = col_msa_credits.update_one(
+                        {"user_id": uid, "last_earned_at": {"$lte": expire_cutoff}, "balance": {"$gt": 0}},
                         {
                             "$set":  {"balance": 0, "credit_expiry_notified": True,
                                       "credit_expiry_warned": True},
                             "$push": {"ledger": {"$each": [{"pts": -bal, "reason": "Credits expired (180 days inactive)", "at": now}], "$slice": -_CREDITS_LEDGER_MAX}}
                         }
                     )
+                    if _res.modified_count == 0:
+                        continue  # user earned/spent in the meantime — nothing to expire
                     await bot.send_message(
                         uid,
                         f"⏰ <b>Your MSA Credits Have Expired</b>\n"
@@ -148,34 +156,26 @@ async def _can_send_auto_msg(uid: int, nudge_type: str = "general", min_type_hou
     if not doc or doc.get("bot_unreachable"):
         return False
 
-    now_ts = _t.time()
+    # All stored stamps are naive *local* datetimes (now_local()). Compare them against
+    # now_local() — NOT time.time() — otherwise naive values are read as server-local
+    # time and every cooldown drifts by the server/IST offset (5.5h on a UTC host).
+    now_dt = now_local()
+
+    def _elapsed_secs(stamp) -> float | None:
+        if isinstance(stamp, (int, float)):  # legacy epoch-seconds values
+            return _t.time() - float(stamp)
+        dt = normalize_local_dt(stamp)
+        return (now_dt - dt).total_seconds() if dt else None
 
     # 1. Global Inter-Nudge Cooldown (Universal 48 hours)
-    last = doc.get("last_auto_promo_at")
-    if last:
-        if hasattr(last, 'timestamp'):
-            last_ts = last.timestamp()
-        elif isinstance(last, (int, float)):
-            last_ts = float(last)
-        else:
-            dt = safe_parse_dt(last)
-            last_ts = dt.timestamp() if dt else 0
-        if (now_ts - last_ts) < _UNIVERSAL_NUDGE_COOLDOWN_SECS:
-            return False
+    elapsed = _elapsed_secs(doc.get("last_auto_promo_at"))
+    if elapsed is not None and elapsed < _UNIVERSAL_NUDGE_COOLDOWN_SECS:
+        return False
 
     # 2. Type-Specific Cooldown
-    nudge_history = doc.get("nudge_history", {})
-    last_type_time = nudge_history.get(nudge_type)
-    if last_type_time:
-        if hasattr(last_type_time, 'timestamp'):
-            last_type_ts = last_type_time.timestamp()
-        elif isinstance(last_type_time, (int, float)):
-            last_type_ts = float(last_type_time)
-        else:
-            dt = safe_parse_dt(last_type_time)
-            last_type_ts = dt.timestamp() if dt else 0
-        if (now_ts - last_type_ts) < (min_type_hours * 3600):
-            return False
+    elapsed = _elapsed_secs((doc.get("nudge_history") or {}).get(nudge_type))
+    if elapsed is not None and elapsed < (min_type_hours * 3600):
+        return False
 
     return True
 
@@ -348,7 +348,12 @@ async def referral_nudge_scheduler():
             candidates = list(col_user_verification.find(
                 {
                     "vault_joined": True,
-                    "vault_joined_at": {"$lte": cutoff},
+                    # vault_joined_at only exists for joins after this fix; older members
+                    # fall back to their signup date so they are not excluded forever.
+                    "$or": [
+                        {"vault_joined_at": {"$lte": cutoff}},
+                        {"vault_joined_at": {"$exists": False}, "first_start": {"$lte": cutoff}},
+                    ],
                     "referral_nudge_sent": {"$ne": True},
                     "bot_unreachable": {"$ne": True},
                 },
@@ -468,7 +473,7 @@ async def leaderboard_motivator_scheduler():
                 t_name = (t_doc or {}).get("first_name") or "Agent"
                 badge = (t_doc or {}).get("referral_tier_badge", "")
                 # NOTE: Credit balances intentionally hidden — show names/rank only (FOMO psychology)
-                top_lines.append(f"  {medals[i]} <b>{t_name}</b>{' ' + badge if badge else ''} — #{i+1} this week")
+                top_lines.append(f"  {medals[i]} <b>{html.escape(t_name)}</b>{' ' + badge if badge else ''} — #{i+1} this week")
 
             top_text = "\n".join(top_lines)
 
@@ -610,6 +615,9 @@ async def vault_anniversary_scheduler():
     """
     while True:
         try:
+            if is_quiet_hours():
+                await asyncio.sleep(1800)
+                continue
             now = now_local()
             for milestone in _ANNIVERSARY_MILESTONES:
                 cutoff_date = now - timedelta(days=milestone["days"])
@@ -628,6 +636,8 @@ async def vault_anniversary_scheduler():
                 for msa in msa_docs:
                     uid    = msa["user_id"]
                     msa_id = msa.get("msa_id", "")
+                    if is_banned(uid):
+                        continue  # no anniversary bonus for banned users (re-checked next run)
                     # Only send to current vault members
                     uv = col_user_verification.find_one(
                         {"user_id": uid, "vault_joined": True},
@@ -644,6 +654,12 @@ async def vault_anniversary_scheduler():
                     first_name = uv.get("first_name") or "Member"
                     credits    = milestone["credits"]
 
+                    # Atomic claim first: a crash after paying can never pay twice
+                    if col_msa_ids.update_one(
+                        {"user_id": uid, f"anniversary.{key}": {"$exists": False}},
+                        {"$set": {f"anniversary.{key}": True, f"anniversary.{key}_fired_at": now}}
+                    ).modified_count == 0:
+                        continue
                     try:
                         # Award bonus credits
                         new_bal = _award_msa_credits(uid, credits, f"Anniversary bonus — {milestone['label']}")
@@ -651,7 +667,7 @@ async def vault_anniversary_scheduler():
                         # Send anniversary DM
                         await bot.send_message(
                             uid,
-                            f"{milestone['emoji']} <b>{first_name}, Happy {milestone['label']} Anniversary!</b>\n"
+                            f"{milestone['emoji']} <b>{html.escape(first_name)}, Happy {milestone['label']} Anniversary!</b>\n"
                             f"━━━━━━━━━━━━━━━━━━━━━━━\n\n"
                             f"{milestone['message']}\n\n"
                             f"━━━━━━━━━━━━━━━━━━━━━━━\n\n"
@@ -661,20 +677,12 @@ async def vault_anniversary_scheduler():
                             parse_mode="HTML"
                         )
 
-                        # Stamp dedup flag
-                        col_msa_ids.update_one(
-                            {"user_id": uid},
-                            {"$set": {f"anniversary.{key}": True, f"anniversary.{key}_fired_at": now}}
-                        )
                         log_to_terminal("ANNIVERSARY", uid, f"{milestone['label']} — +{credits} credits — {first_name}")
                         await asyncio.sleep(0.4)
 
                     except Exception as _dm_err:
+                        # Credits are already in the account; only the DM failed — no retry/pay again
                         logger.warning(f"[ANNIVERSARY] DM failed for {uid}: {_dm_err}")
-                        col_msa_ids.update_one(
-                            {"user_id": uid},
-                            {"$set": {f"anniversary.{key}": False}}  # retry next run
-                        )
 
             logger.info("[ANNIVERSARY] Scheduler run complete")
 
@@ -698,7 +706,7 @@ def _build_review_nudge_msg(wave_key: str, name: str) -> str:
     """Returns the psychology-designed message for each review reminder wave.
     Each wave has a unique tone: soft invite → value → social proof → final nudge.
     """
-    n = (name or "Agent")[:25]
+    n = html.escape((name or "Agent")[:25])
     if wave_key == "review_nudge_w1":
         return (
             f"⭐ <b>{n}, you've been inside the Vault for 3 days.</b>\n\n"
@@ -1108,20 +1116,40 @@ async def weekly_leaderboard_scheduler():
     while True:
         try:
             now = now_local()
-            # 6 corresponds to Sunday
-            days_until_sunday = (6 - now.weekday()) % 7 or 7
-            next_run = now.replace(hour=9, minute=0, second=0, microsecond=0) + timedelta(days=days_until_sunday)
-            wait_secs = (next_run - now).total_seconds()
-            await asyncio.sleep(max(wait_secs, 60))
+            # 6 corresponds to Sunday. Next Sunday 09:00 — TODAY if it's Sunday before 09:00
+            # (the old "% 7 or 7" skipped a whole week after any Sunday-morning restart).
+            next_run = now.replace(hour=9, minute=0, second=0, microsecond=0) + timedelta(days=(6 - now.weekday()) % 7)
+            if next_run <= now:
+                next_run += timedelta(days=7)
+            await asyncio.sleep(max((next_run - now).total_seconds(), 60))
+
+            # 3) Exactly-once per ISO week, persisted — a redeploy around 09:00 can't pay twice
+            _iso = now_local().isocalendar()
+            _week_key = f"{_iso[0]}-W{_iso[1]:02d}"
+            # Atomic claim: matches an older week's marker or creates the first one; if THIS
+            # week's marker already exists, the upsert hits the unique `key` index instead.
+            try:
+                db["bot1_state_persistence"].update_one(
+                    {"key": "weekly_leaderboard_last_run", "value": {"$ne": _week_key}},
+                    {"$set": {"value": _week_key, "ran_at": now_local()}},
+                    upsert=True,
+                )
+            except DuplicateKeyError:
+                logger.info(f"[LEADERBOARD] {_week_key} already processed — skipping")
+                continue
 
             pipeline = [
                 {"$unwind": "$ledger"},
-                {"$match": {"ledger.reason": {"$regex": "^Purchase:"}}},
+                # THIS WEEK only — previously summed all-time spend, so the same user won every week
+                {"$match": {"ledger.reason": {"$regex": "^Purchase:"},
+                            "ledger.at": {"$gte": now_local() - timedelta(days=7)}}},
                 {"$group": {"_id": "$user_id", "spent": {"$sum": {"$multiply": ["$ledger.pts", -1]}}, "last_purchase_time": {"$max": "$ledger.at"}}},
+                {"$match": {"spent": {"$gt": 0}}},
                 {"$sort": {"spent": -1, "last_purchase_time": 1}},
-                {"$limit": 3},
+                {"$limit": 10},
             ]
-            top3 = list(col_msa_credits.aggregate(pipeline))
+            # Banned users can never win (or be paid)
+            top3 = [r for r in col_msa_credits.aggregate(pipeline) if not is_banned(r["_id"])][:3]
             if not top3: 
                 continue
 
@@ -1205,12 +1233,16 @@ async def weekly_leaderboard_scheduler():
                 "_Only the active get rewarded._"
             )
 
-            vault_members = list(col_user_verification.find({"vault_joined": True}, {"user_id": 1}))
+            vault_members = list(col_user_verification.find(
+                {"vault_joined": True, "bot_unreachable": {"$ne": True}}, {"user_id": 1}
+            ))
             top_uids      = set(rank_msg_map.keys())
             sent_winners  = 0
             sent_non_win  = 0
             for mdoc in vault_members:
                 u = mdoc["user_id"]
+                if is_banned(u):
+                    continue
                 try:
                     if u in top_uids:
                         msg = rank_msg_map.get(u, "")
@@ -1221,6 +1253,8 @@ async def weekly_leaderboard_scheduler():
                         await bot.send_message(u, announce_non_winner, parse_mode=ParseMode.MARKDOWN)
                         sent_non_win += 1
                     await asyncio.sleep(0.05)
+                except TelegramRetryAfter as tra:
+                    await asyncio.sleep(tra.retry_after + 1)
                 except Exception:
                     pass
 

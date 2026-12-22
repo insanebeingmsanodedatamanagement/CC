@@ -53,7 +53,15 @@ class MongoFSMStorage(BaseStorage):
         except Exception:
             pass
 
+    _CACHE_MAX = 5000
+
+    def _bound_cache(self) -> None:
+        if len(self._state_cache) > self._CACHE_MAX or len(self._data_cache) > self._CACHE_MAX:
+            self._state_cache.clear()
+            self._data_cache.clear()
+
     async def get_state(self, key: StorageKey) -> Optional[str]:
+        self._bound_cache()
         k = self._key_str(key)
         if k in self._state_cache:
             return self._state_cache[k]

@@ -168,14 +168,8 @@ def _store_initial_source(user_id: int, source: str, first_name: str = "") -> No
     try:
         existing = col_user_verification.find_one({"user_id": user_id}, {"initial_source": 1, "first_name": 1})
         if existing is None:
-            # Brand-new user — STRICT MODE: grace is disabled, vault join is mandatory
-            _set_fields = {
-                "initial_source": source,
-                "grace_allowed": False,    # STRICT: no free pass
-                "grace_consumed": True,    # Pre-consumed so all grace checks hard-block
-                "grace_consumed_at": now_local(),
-                "grace_consumed_via": "STRICT_MODE",
-            }
+            # Brand-new user — vault join is mandatory for all content
+            _set_fields = {"initial_source": source}
             if first_name:
                 _set_fields["first_name"] = first_name
             col_user_verification.update_one(
@@ -200,6 +194,24 @@ def _store_initial_source(user_id: int, source: str, first_name: str = "") -> No
                 )
     except Exception as e:
         logger.warning(f"_store_initial_source failed ({source}): {e}")
+
+
+def _store_entry_item(user_id: int, source: str, item_code: str) -> None:
+    """
+    First-touch record of WHICH content brought the user in (e.g. PDF index "7" via IG,
+    or IGCC code "CC4"). Written once, never overwritten. Used after they join the vault
+    to pick bonus content they missed, and to vary referral rewards.
+    """
+    if not item_code:
+        return
+    try:
+        col_user_verification.update_one(
+            {"user_id": user_id, "entry_item_code": {"$exists": False}},
+            {"$set": {"entry_item_code": str(item_code), "entry_item_source": source,
+                      "entry_item_at": now_local()}},
+        )
+    except Exception as e:
+        logger.warning(f"_store_entry_item failed ({source}): {e}")
 
 
 def track_user_source(user_id: int, source: str, username: str, first_name: str, msa_id: str, language_code: str = "unknown"):
@@ -303,6 +315,7 @@ async def _sync_pre_vault_user(user_id: int, username: str, first_name: str) -> 
             vault_joined=True,
             verified=True,
             ever_verified=True,
+            vault_joined_at=now_local(),
         )
         # Clear any stale lifecycle fields
         col_user_verification.update_one(

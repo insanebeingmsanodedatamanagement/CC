@@ -106,7 +106,7 @@ async def _build_daily_report(period: str) -> str:
         total_ig_content = col_ig_content.count_documents({})
 
         # New users today
-        today_start = now_tz.replace(hour=0, minute=0, second=0, microsecond=0)
+        today_start = now_local().replace(hour=0, minute=0, second=0, microsecond=0)  # naive local, like stored dates
         new_today = col_user_verification.count_documents({
             "first_start": {"$gte": today_start}
         })
@@ -147,7 +147,7 @@ async def _build_daily_report(period: str) -> str:
             db_size_str = "N/A"
 
         # 7-day churn: users who left vault in the last 7 days
-        seven_days_ago = now_tz - timedelta(days=7)
+        seven_days_ago = now_local() - timedelta(days=7)  # naive local, like stored dates
         left_7d = col_user_verification.count_documents({
             "vault_joined": False,
             "vault_left_at": {"$gte": seven_days_ago}
@@ -157,13 +157,13 @@ async def _build_daily_report(period: str) -> str:
             "verified": True,
             "vault_left_at": {"$exists": False},  # currently active
         })
-        # Grace conversion
+        # Vault conversion funnel: everyone who started the bot → joined the vault (ever)
         try:
-            grace_consumed_total = col_user_verification.count_documents({"grace_consumed": True})
-            grace_converted_total = col_user_verification.count_documents({"grace_consumed": True, "vault_joined": True})
+            funnel_started = col_user_verification.count_documents({})
+            funnel_joined  = col_user_verification.count_documents({"ever_verified": True})
         except Exception:
-            grace_consumed_total = 0
-            grace_converted_total = 0
+            funnel_started = 0
+            funnel_joined  = 0
 
         # Credit economy stats
         try:
@@ -217,8 +217,8 @@ async def _build_daily_report(period: str) -> str:
             "db_status": db_status_str,
             "db_size_str": db_size_str,
             "left_7d": left_7d,
-            "grace_consumed_total": grace_consumed_total,
-            "grace_converted_total": grace_converted_total,
+            "funnel_started": funnel_started,
+            "funnel_joined": funnel_joined,
             "total_circulating": total_circulating,
             "users_with_credits": users_with_credits,
             "total_reviews": total_reviews,
@@ -257,10 +257,10 @@ async def _build_daily_report(period: str) -> str:
         f"━━ ⭐ RATINGS & REVIEWS ━━\n"
         f"• Total Reviews: `{stats['total_reviews']}`\n"
         f"• Average Score: `⭐ {stats['avg_stars']}/5.0`\n\n"
-        f"━━ 🎁 GRACE PASS FUNNEL ━━\n"
-        f"• Grace consumed (all time): `{stats['grace_consumed_total']}`\n"
-        f"• Converted to vault: `{stats['grace_converted_total']}` "
-        f"({'%.1f' % (stats['grace_converted_total']/stats['grace_consumed_total']*100 if stats['grace_consumed_total'] else 0)}%)\n\n"
+        f"━━ 🎯 VAULT CONVERSION FUNNEL ━━\n"
+        f"• Started the bot (all time): `{stats['funnel_started']}`\n"
+        f"• Joined the vault (ever): `{stats['funnel_joined']}` "
+        f"({'%.1f' % (stats['funnel_joined']/stats['funnel_started']*100 if stats['funnel_started'] else 0)}%)\n\n"
         f"━━ 📦 CONTENT ━━\n"
         f"• PDFs in DB: `{stats['total_pdfs']}`\n"
         f"• IG Content: `{stats['total_ig_content']}`\n"

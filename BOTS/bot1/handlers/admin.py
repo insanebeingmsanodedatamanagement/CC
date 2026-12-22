@@ -463,7 +463,15 @@ async def reset_confirm2(message: types.Message, state: FSMContext):
 
     data   = await state.get_data()
     target = data.get("reset_target")
-    label  = "Bot 1" if target == "bot1" else ("Bot 2" if target == "bot2" else "Bot 3")
+    if target not in ("bot1", "bot2", "bot3"):
+        # Lost/expired selection: never report a fake "reset complete"
+        await state.clear()
+        await message.answer(
+            "⚠️ Reset session expired — nothing was deleted. Run /resetdata again.",
+            reply_markup=get_user_menu(message.from_user.id),
+        )
+        return
+    label  = {"bot1": "Bot 1", "bot2": "Bot 2", "bot3": "Bot 3"}[target]
 
     try:
         results: dict[str, int] = {}

@@ -127,7 +127,7 @@ async def _handle_main_tutorial_request(message: types.Message, state: FSMContex
         parse_mode=ParseMode.MARKDOWN
     )
     await message.answer(
-        "_Questions? **📞 SUPPORT** is always available 24/7._",
+        "_Questions?_ *📞 SUPPORT* _is always available 24/7._",
         reply_markup=get_user_menu(user_id),
         parse_mode=ParseMode.MARKDOWN
     )
@@ -741,7 +741,7 @@ async def guide_legacy_menu_btn(message: types.Message, state: FSMContext):
 
 @router.message(
     F.text == "🏠 MAIN MENU",
-    ~StateFilter(SearchCodeStates.waiting_for_code, SearchCodeStates.waiting_for_first_code)
+    ~StateFilter(SearchCodeStates.waiting_for_code)
 )
 async def guide_back_to_main_bot1(message: types.Message, state: FSMContext):
     """Return to main menu, clearing any guide state (bot1)."""
@@ -766,9 +766,12 @@ async def guide_back_to_main_bot1(message: types.Message, state: FSMContext):
         f"  📊 **DASHBOARD** — Your vault stats & MSA+ ID\n"
         f"  🔍 **SEARCH CODE** — Unlock exclusive content\n"
         f"  📺 **WATCH TUTORIAL** — Your starter guide video\n"
+        f"  🛍️ **REWARD STORE** — Spend credits to unlock elite content\n"
+        f"  🏆 **LEADERBOARDS** — Track the top elite earners\n"
         f"  📖 **AGENT GUIDE** — Full bot manual\n"
         f"  📜 **RULES** — Community code of conduct\n"
         f"  🤝 **REFERRAL** — Share your link & earn rewards\n"
+        f"  ⭐ **RATE AGENT** — Tell us how we're doing\n"
         f"  📞 **SUPPORT** — Open a ticket anytime\n\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         "💎 _MSA NODE Agent V2  |  Your Exclusive Gateway_",
@@ -855,7 +858,8 @@ async def cmd_traffic(message: types.Message):
         # ── Last 7 days new sign-ups ───────────────────────────────────────────
         from datetime import timedelta
         week_ago  = now_local() - timedelta(days=7)
-        new_7d    = _tracking.count_documents({"joined_at": {"$gte": week_ago}})
+        # bot2_user_tracking stores the first-touch date as `first_start` (there is no `joined_at`)
+        new_7d    = _tracking.count_documents({"first_start": {"$gte": week_ago}})
 
         # ── Build report ──────────────────────────────────────────────────────
         bar_len = 20
@@ -925,9 +929,12 @@ async def cmd_menu(message: types.Message, state: FSMContext):
         f"  📊 **DASHBOARD** — Your vault stats & MSA+ ID\n"
         f"  🔍 **SEARCH CODE** — Unlock exclusive content\n"
         f"  📺 **WATCH TUTORIAL** — Your starter guide video\n"
+        f"  🛍️ **REWARD STORE** — Spend credits to unlock elite content\n"
+        f"  🏆 **LEADERBOARDS** — Track the top elite earners\n"
         f"  📖 **AGENT GUIDE** — Full bot manual\n"
         f"  📜 **RULES** — Community code of conduct\n"
         f"  🤝 **REFERRAL** — Share your link & earn rewards\n"
+        f"  ⭐ **RATE AGENT** — Tell us how we're doing\n"
         f"  📞 **SUPPORT** — Open a ticket anytime\n\n"
         f"━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
         "💎 _MSA NODE Agent V2  |  Your Exclusive Gateway_",

@@ -1,4 +1,7 @@
 """Bot 2 module: `bot2.services.core_services`."""
+import asyncio
+
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram import types
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State
@@ -1023,31 +1026,44 @@ CATEGORY_MAP = {
 
 def get_target_users_for_category(category: str) -> list:
     """
-    Resolve list of target user dicts [{"user_id": uid}, ...] for a given category.
-    Strictly restricted to active vault members (vault_joined: True).
-    Categories supported: ALL, YT, IG, IGCC, YTCODE, REFERRAL, UNKNOWN.
-    """
+    THE single resolver for every broadcast path (immediate, scheduled, resend).
+    Returns [{"user_id": uid}, ...] — always restricted to active, reachable vault
+    members, and always excluding banned and suspended users.
 
-    _active_vault_ids = {u["user_id"] for u in col_user_verification.find({"vault_joined": True}, {"user_id": 1})}
+    Categories: ALL, VAULT (FOMO DROP), REFERRAL, HIGH_CREDIT, AT_RISK, NEW_THIS_WEEK,
+    and first-touch sources (YT, IG, IGCC, YTCODE, UNKNOWN).
+    """
+    from datetime import timedelta as _td
+    active = {u["user_id"] for u in col_user_verification.find(
+        {"vault_joined": True, "bot_unreachable": {"$ne": True}}, {"user_id": 1}
+    )}
 
     cat = (category or "").upper().strip()
-    if cat == "ALL":
-        target_users = [{"user_id": uid} for uid in _active_vault_ids]
+    if cat in ("ALL", "VAULT (FOMO DROP)"):
+        ids = set(active)
     elif cat == "REFERRAL":
-        ref_uids = set(u["user_id"] for u in col_user_tracking.find({"source": "REFERRAL"}, {"user_id": 1}))
+        ids = {u["user_id"] for u in col_user_tracking.find({"source": "REFERRAL"}, {"user_id": 1})}
         try:
-            ref_uids.update(col_referrals.distinct("referrer_id"))
+            ids.update(col_referrals.distinct("referrer_id"))
         except Exception:
             pass
-        target_users = [{"user_id": uid} for uid in ref_uids if uid in _active_vault_ids]
-    else:
-        # YT, IG, IGCC, YTCODE, UNKNOWN
-        tracking_docs = list(col_user_tracking.find({"source": cat}, {"user_id": 1}))
-        target_users = [u for u in tracking_docs if u["user_id"] in _active_vault_ids]
+    elif cat == "HIGH_CREDIT":
+        ids = {u["user_id"] for u in db["bot1_msa_credits"].find({"balance": {"$gte": 100}}, {"user_id": 1})}
+    elif cat == "AT_RISK":
+        cutoff = now_local() - _td(days=14)
+        ids = {u["user_id"] for u in col_user_verification.find(
+            {"vault_joined": True, "last_content_access_at": {"$lt": cutoff}}, {"user_id": 1})}
+    elif cat == "NEW_THIS_WEEK":
+        week_ago = now_local() - _td(days=7)
+        ids = {u["user_id"] for u in db["bot1_msa_ids"].find({"allocated_at": {"$gte": week_ago}}, {"user_id": 1})}
+    else:  # YT, IG, IGCC, YTCODE, UNKNOWN
+        ids = {u["user_id"] for u in col_user_tracking.find({"source": cat}, {"user_id": 1})}
 
-    banned_uids = set(b.get("user_id") for b in col_banned_users.find({}, {"user_id": 1}))
-    suspended_uids = set(s.get("user_id") for s in col_suspended_features.find({}, {"user_id": 1}))
-    return [u for u in target_users if u.get("user_id") and u["user_id"] not in banned_uids and u["user_id"] not in suspended_uids]
+    # Bot-2-gate bans (scope "bot2") only lock someone out of the admin bot — they are
+    # still Bot 1 members and keep receiving broadcasts.
+    excluded = {b.get("user_id") for b in col_banned_users.find({"scope": {"$ne": "bot2"}}, {"user_id": 1})}
+    excluded |= {x.get("user_id") for x in col_suspended_features.find({}, {"user_id": 1})}
+    return [{"user_id": uid} for uid in ids if uid and uid in active and uid not in excluded]
 
 
 def get_admin_menu():
@@ -1339,21 +1355,44 @@ def _build_inline_keyboard(buttons_data: list) -> InlineKeyboardMarkup | None:
     return InlineKeyboardMarkup(inline_keyboard=keyboard) if keyboard else None
 
 
+_CAPTION_MAX = 1024  # Telegram hard limit for media captions
+
+
 async def _send_broadcast_item(bot_instance, uid: int, text: str, media_type: str = None, media_file_id: str = None, reply_markup=None):
-    """Helper to send text or rich media (photo, video, document, animation) with caption & inline keyboard."""
+    """
+    Send text or rich media (photo, video, document, animation) with caption & inline keyboard.
+    - Captions over Telegram's 1024-char limit: media is sent bare, then the full text
+      (previously the send failed for EVERY recipient).
+    - Telegram flood control (RetryAfter): waits the requested time and retries (up to 2x)
+      instead of silently dropping that user.
+    """
     safe_text = str(text).strip() if text is not None else ""
-    if media_type == "photo" and media_file_id:
-        return await bot_instance.send_photo(uid, photo=media_file_id, caption=safe_text if safe_text else None, parse_mode="HTML", reply_markup=reply_markup)
-    elif media_type == "video" and media_file_id:
-        return await bot_instance.send_video(uid, video=media_file_id, caption=safe_text if safe_text else None, parse_mode="HTML", reply_markup=reply_markup)
-    elif media_type == "document" and media_file_id:
-        return await bot_instance.send_document(uid, document=media_file_id, caption=safe_text if safe_text else None, parse_mode="HTML", reply_markup=reply_markup)
-    elif media_type == "animation" and media_file_id:
-        return await bot_instance.send_animation(uid, animation=media_file_id, caption=safe_text if safe_text else None, parse_mode="HTML", reply_markup=reply_markup)
-    else:
-        if not safe_text:
-            safe_text = "📢 <b>MSA NODE Announcement</b>"
-        return await bot_instance.send_message(uid, safe_text, parse_mode="HTML", reply_markup=reply_markup)
+    senders = {
+        "photo": ("send_photo", "photo"),
+        "video": ("send_video", "video"),
+        "document": ("send_document", "document"),
+        "animation": ("send_animation", "animation"),
+    }
+
+    async def _once():
+        if media_type in senders and media_file_id:
+            meth, arg = senders[media_type]
+            if len(safe_text) <= _CAPTION_MAX:
+                return await getattr(bot_instance, meth)(
+                    uid, **{arg: media_file_id}, caption=safe_text or None,
+                    parse_mode="HTML", reply_markup=reply_markup)
+            await getattr(bot_instance, meth)(uid, **{arg: media_file_id})
+            return await bot_instance.send_message(uid, safe_text, parse_mode="HTML", reply_markup=reply_markup)
+        return await bot_instance.send_message(
+            uid, safe_text or "📢 <b>MSA NODE Announcement</b>", parse_mode="HTML", reply_markup=reply_markup)
+
+    for attempt in range(3):
+        try:
+            return await _once()
+        except TelegramRetryAfter as e:
+            if attempt == 2:
+                raise
+            await asyncio.sleep(e.retry_after + 1)
 
 
 def _parse_custom_buttons(text_input: str) -> list:

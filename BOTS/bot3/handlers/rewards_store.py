@@ -253,6 +253,8 @@ async def list_rewards(message: types.Message, state: FSMContext):
 @router.message(F.text == "📋 LIST")
 async def comprehensive_list_handler(message: types.Message, state: FSMContext):
     """Show menu to choose between ALL, IG CC, or REWARDS"""
+    if not await check_authorization(message, "comprehensive_list_handler", "can_list"):
+        return
     kb = ReplyKeyboardMarkup(keyboard=[
         [KeyboardButton(text="📚 ALL"), KeyboardButton(text="📸 IG CONTENT")],
         [KeyboardButton(text="🎁 REWARDS")],
@@ -264,6 +266,8 @@ async def comprehensive_list_handler(message: types.Message, state: FSMContext):
 @router.message(F.text == "📚 ALL")
 async def list_all_pdfs(message: types.Message, state: FSMContext):
     """Show all PDFs with pagination (5 per page)"""
+    if not await check_authorization(message, "list_all_pdfs", "can_list"):
+        return
     await state.set_state(ListStates.viewing_all)
     await send_all_pdfs_view(message, page=0)
 
@@ -271,6 +275,8 @@ async def list_all_pdfs(message: types.Message, state: FSMContext):
 @router.message(F.text == "📸 IG CONTENT")
 async def list_ig_content(message: types.Message, state: FSMContext):
     """Show all IG content with pagination (10 per page) - from LIST menu"""
+    if not await check_authorization(message, "list_ig_content", "can_list"):
+        return
     await state.set_state(ListStates.viewing_ig)
     await send_all_ig_view(message, page=0)
 
@@ -877,6 +883,36 @@ async def store_menu_handler(message: types.Message, state: FSMContext):
     )
 
 
+def _store_limits_text(d: dict) -> str:
+    """Human summary of an item's stock limit / end date (both optional)."""
+    max_stock = int(d.get("max_stock") or 0)
+    sold = int(d.get("purchase_count") or 0)
+    stock = f"{max(0, max_stock - sold)}/{max_stock} left" if max_stock > 0 else "Unlimited"
+    if max_stock > 0 and sold >= max_stock:
+        stock = f"SOLD OUT ({sold}/{max_stock})"
+    exp = d.get("expires_at")
+    ends = exp.strftime("%d %b %Y %I:%M %p") if hasattr(exp, "strftime") else "No end date"
+    return f"📦 Stock: {stock} | ⏳ {ends}"
+
+
+def _parse_store_expiry(text: str, now):
+    """'NONE' → None (no end date). Otherwise a future local datetime; raises ValueError if invalid."""
+    t = " ".join((text or "").strip().split())
+    if t.upper() in ("NONE", "NO", "0", "OFF"):
+        return None
+    for fmt in ("%Y-%m-%d %H:%M", "%d-%m-%Y %H:%M", "%d/%m/%Y %H:%M", "%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y"):
+        try:
+            dt = datetime.strptime(t, fmt)
+        except ValueError:
+            continue
+        if "%H" not in fmt:
+            dt = dt.replace(hour=23, minute=59)  # date only → end of that day
+        if dt <= now:
+            raise ValueError("past")
+        return dt
+    raise ValueError("format")
+
+
 @router.message(F.text == "📋 LIST STORE ITEMS")
 async def list_store_items(message: types.Message, state: FSMContext):
     if not await check_authorization(message, "List Store Items", "can_list"):
@@ -890,8 +926,9 @@ async def list_store_items(message: types.Message, state: FSMContext):
     for i, d in enumerate(docs, 1):
         status = "✅ Active" if d.get("active") else "⛔ Inactive"
         lines.append(
-            f"<b>{i}. {d.get('name','?')}</b> — {d.get('cost',0)} Credits | {status}\n"
-            f"   {d.get('description','')[:60]}"
+            f"<b>{i}. {_html.escape(str(d.get('name','?')))}</b> — {d.get('cost',0)} Credits | {status}\n"
+            f"   {_store_limits_text(d)}\n"
+            f"   {_html.escape(str(d.get('description',''))[:60])}"
         )
     lines.append("\n👉 <b>Type an item number to view its full reward payload.</b>")
     await state.update_data(store_docs=[str(d["_id"]) for d in docs])
@@ -922,7 +959,8 @@ async def list_store_select(message: types.Message, state: FSMContext):
         f"────────────────────\n"
         f"<b>Button Label:</b> <code>{doc.get('btn_name', '?')}</code>\n"
         f"<b>Cost:</b> {doc.get('cost', 0)} Credits\n"
-        f"<b>Status:</b> {status}\n\n"
+        f"<b>Status:</b> {status}\n"
+        f"{_store_limits_text(doc)}\n\n"
         f"<b>Preview Description:</b>\n{doc.get('description', 'None')}\n\n"
         f"<b>💎 FULL REWARD PAYLOAD:</b>\n"
         f"<pre>{_html.escape(doc.get('reward_text', ''))}</pre>\n"
@@ -1020,7 +1058,8 @@ async def add_store_reward_txt(message: types.Message, state: FSMContext):
         f"🔘 Button Label: <code>{doc['btn_name']}</code>\n"
         f"💰 Cost: {data['cost']} MSA Credits\n"
         f"🆔 Item ID: <code>{item_id}</code>\n"
-        f"✅ Status: Active (visible in 🛍️ REWARD STORE)",
+        f"✅ Status: Active (visible in 🛍️ REWARD STORE)\n\n"
+        f"<i>Tip: set a stock limit or an end date via ✏️ EDIT STORE ITEM.</i>",
         reply_markup=get_store_menu(), parse_mode="HTML"
     )
 
@@ -1083,6 +1122,8 @@ _STORE_EDIT_FIELDS = {
     "4": ("cost",        "Cost (Credits)"),
     "5": ("reward_text", "Reward Text"),
     "6": ("active",      "Toggle Active/Inactive"),
+    "7": ("max_stock",   "Stock Limit"),
+    "8": ("expires_at",  "End Date"),
 }
 
 
@@ -1091,6 +1132,7 @@ def _store_field_keyboard() -> ReplyKeyboardMarkup:
         [KeyboardButton(text="1. Name"),         KeyboardButton(text="2. Button Label")],
         [KeyboardButton(text="3. Description"),  KeyboardButton(text="4. Cost")],
         [KeyboardButton(text="5. Reward Text"),  KeyboardButton(text="6. Toggle Active")],
+        [KeyboardButton(text="7. Stock Limit"),  KeyboardButton(text="8. End Date")],
         [KeyboardButton(text="❌ CANCEL")],
     ], resize_keyboard=True)
 
@@ -1134,9 +1176,10 @@ async def edit_store_select(message: types.Message, state: FSMContext):
         f"💳 Cost: {doc.get('cost',0)} Credits\n"
         f"🔘 Button: <code>{doc.get('btn_name','')}</code>\n"
         f"📝 Desc: {doc.get('description','') or '—'}\n"
-        f"📦 Status: {status}\n\n"
+        f"📦 Status: {status}\n"
+        f"{_store_limits_text(doc)}\n\n"
         f"Which field do you want to edit?\n"
-        f"<i>1=Name  2=Button Label  3=Desc  4=Cost  5=Reward Text  6=Toggle Active</i>",
+        f"<i>1=Name  2=Button Label  3=Desc  4=Cost  5=Reward Text  6=Toggle Active  7=Stock Limit  8=End Date</i>",
         reply_markup=_store_field_keyboard(), parse_mode="HTML"
     )
     await state.set_state(StoreStates.edit_field)
@@ -1150,6 +1193,7 @@ async def edit_store_field(message: types.Message, state: FSMContext):
     btn_map = {
         "1. Name": "1", "2. Button Label": "2", "3. Description": "3",
         "4. Cost": "4", "5. Reward Text": "5", "6. Toggle Active": "6",
+        "7. Stock Limit": "7", "8. End Date": "8",
     }
     choice = btn_map.get(message.text.strip(), message.text.strip())
     if choice not in _STORE_EDIT_FIELDS:
@@ -1173,7 +1217,12 @@ async def edit_store_field(message: types.Message, state: FSMContext):
     await state.set_state(StoreStates.edit_value)
     await message.answer(
         f"✏️ Enter the new <b>{field_label}</b>:"
-        + ("\n<i>Enter a positive number.</i>" if field_key == "cost" else ""),
+        + ("\n<i>Enter a positive number.</i>" if field_key == "cost" else "")
+        + ("\n<i>Total units that can be sold (copies already sold count). Send <code>0</code> for unlimited.</i>"
+           if field_key == "max_stock" else "")
+        + ("\n<i>When the item leaves the shop, e.g. <code>2026-12-31 23:59</code> or <code>31-12-2026</code> "
+           "(date only = end of that day). Send <code>NONE</code> to remove the end date.</i>"
+           if field_key == "expires_at" else ""),
         reply_markup=get_cancel_keyboard(), parse_mode="HTML"
     )
 
@@ -1198,6 +1247,34 @@ async def edit_store_value(message: types.Message, state: FSMContext):
             return await message.answer("⚠️ Enter a positive number.", reply_markup=get_cancel_keyboard())
     elif field_key == "btn_name":
         new_val = new_val[:25]
+    elif field_key == "max_stock":
+        try:
+            new_val = int(new_val)
+            if new_val < 0: raise ValueError
+        except ValueError:
+            return await message.answer("⚠️ Enter 0 (unlimited) or a positive number.", reply_markup=get_cancel_keyboard())
+    elif field_key == "expires_at":
+        try:
+            new_val = _parse_store_expiry(new_val, now_local())
+        except ValueError as _ve:
+            msg = ("⚠️ That date is already in the past." if str(_ve) == "past"
+                   else "⚠️ Use <code>YYYY-MM-DD HH:MM</code>, <code>DD-MM-YYYY</code>, or <code>NONE</code>.")
+            return await message.answer(msg, reply_markup=get_cancel_keyboard(), parse_mode="HTML")
+        if new_val is None:
+            col_store_items.update_one({"_id": ObjectId(oid)}, {"$unset": {"expires_at": ""}})
+        else:
+            col_store_items.update_one({"_id": ObjectId(oid)}, {"$set": {"expires_at": new_val}})
+        # An item the cleanup job retired for expiring comes back once its date is extended/removed
+        col_store_items.update_one(
+            {"_id": ObjectId(oid), "deactivated_reason": "EXPIRED"},
+            {"$set": {"active": True}, "$unset": {"deactivated_reason": ""}},
+        )
+        await state.clear()
+        ends = new_val.strftime("%d %b %Y %I:%M %p") if new_val else "no end date"
+        return await message.answer(
+            f"✅ <b>{_html.escape(str(item_name))}</b> — End Date set to <b>{ends}</b>.",
+            reply_markup=get_store_menu(), parse_mode="HTML"
+        )
 
     col_store_items.update_one({"_id": ObjectId(oid)}, {"$set": {field_key: new_val}})
     await state.clear()

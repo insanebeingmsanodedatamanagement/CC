@@ -1,5 +1,6 @@
 """Bot 1 module: `bot1.services.credits`."""
 from aiogram.enums import ParseMode
+from pymongo.errors import DuplicateKeyError
 
 from bot1.config import EFFECT_FIRE, _escape_md, bot, logger, now_local, safe_send_with_effect
 from bot1.database import col_milestones, col_msa_credits, col_user_verification, db
@@ -21,6 +22,9 @@ def _award_msa_credits(user_id: int, points: int, reason: str = "") -> int:
                 "$inc": inc_doc,
                 "$push": {"ledger": {"$each": [{"pts": points, "reason": reason, "at": now_local()}], "$slice": -_CREDITS_LEDGER_MAX}},
                 "$set":  {"last_earned_at": now_local()},  # ← expiry tracker
+                # Earning restarts the 150/180-day clock → re-arm both expiry notices,
+                # so a later inactivity period is warned (and expired) again.
+                "$unset": {"credit_expiry_warned": "", "credit_expiry_notified": ""},
                 "$setOnInsert": {"user_id": user_id, "purchased_items": [], "total_spent": 0}
             },
             upsert=True,
@@ -147,21 +151,21 @@ async def _check_milestone_rewards(referrer_id: int, confirmed_count: int) -> No
         ))
         for ms in milestones:
             ms_id = str(ms.get("_id", ""))
-            # Guard: only fire once per user per milestone
-            already = col_msa_credits.find_one(
-                {"user_id": referrer_id, "fired_milestones": ms_id}
-            )
-            if already:
+            # Atomic once-only claim: the $ne filter + unique user_id index means
+            # concurrent confirmations can never both fire the same milestone.
+            try:
+                claim = col_msa_credits.update_one(
+                    {"user_id": referrer_id, "fired_milestones": {"$ne": ms_id}},
+                    {
+                        "$addToSet": {"fired_milestones": ms_id},
+                        "$setOnInsert": {"balance": 0, "purchased_items": []}
+                    },
+                    upsert=True
+                )
+            except DuplicateKeyError:
+                continue  # doc exists and already contains ms_id
+            if claim.modified_count == 0 and claim.upserted_id is None:
                 continue
-            # Mark milestone as fired
-            col_msa_credits.update_one(
-                {"user_id": referrer_id},
-                {
-                    "$addToSet": {"fired_milestones": ms_id},
-                    "$setOnInsert": {"user_id": referrer_id, "balance": 0, "purchased_items": []}
-                },
-                upsert=True
-            )
             # Award bonus credits if set
             bonus_pts = int(ms.get("bonus_credits", 0))
             if bonus_pts > 0:

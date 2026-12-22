@@ -40,8 +40,10 @@ class Bot3AdminGateMiddleware(BaseMiddleware):
         now_m = time.monotonic()
         if now_m < self._allowed_admin_cache.get(user_id, 0.0):
             return True
-        doc = col_admins.find_one({"user_id": user_id}, {"locked": 1, "active": 1})
-        if doc and not doc.get("locked", False) and doc.get("active", True):
+        # The lock UI writes `is_locked` (new admins start locked); `locked` is the legacy name.
+        # Checking only `locked` let locked / not-yet-approved admins straight through the gate.
+        doc = col_admins.find_one({"user_id": user_id}, {"is_locked": 1, "locked": 1, "active": 1})
+        if doc and not doc.get("is_locked", False) and not doc.get("locked", False) and doc.get("active", True):
             if len(self._allowed_admin_cache) > 1000:
                 self._allowed_admin_cache.clear()
             self._allowed_admin_cache[user_id] = now_m + self._ADMIN_CACHE_TTL
@@ -90,9 +92,10 @@ class Bot3AdminGateMiddleware(BaseMiddleware):
 
             was_banned = False
             if recent_cnt >= 3:
+                # $setOnInsert: never overwrite an existing ban record (e.g. a Bot 1 flood ban sync)
                 col_banned_users.update_one(
                     {"user_id": uid},
-                    {"$set": {
+                    {"$setOnInsert": {
                         "user_id": uid,
                         "banned_by": "SYSTEM",
                         "reason": "3+ unauthorized Bot 3 access attempts within 5 minutes",

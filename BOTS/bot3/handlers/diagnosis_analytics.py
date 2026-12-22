@@ -20,6 +20,7 @@ from bot3.config import BOT_TOKEN, MASTER_ADMIN_ID, MONGO_URI, bot, logger, now_
 from bot3.database import client, col_admins, col_backups, col_bot3_backups, col_ig_content, col_live_logs, col_logs, col_pdfs, col_rewards, col_settings, db
 from bot3.services.backup_engine import create_backup_file
 from bot3.services.core_services import AnalyticsStates, IGAffiliateDeleteStates, IGAffiliateEditStates, IGAffiliateStates, check_authorization, check_authorization_user, ensure_pdf_codes, ensure_unique_msa_code_index, generate_unique_pdf_start_code, get_analytics_menu, get_cancel_keyboard, get_ig_affiliate_menu, get_ig_menu, health_monitor, log_to_terminal, log_user_action, randomize_non_4_digit_msa_codes, repair_missing_duplicate_msa_codes, send_chunked_message, send_ig_list_view, split_text_chunks
+from bot3.services.once import claim_once
 
 router = Router(name="bot3_diagnosis_analytics")
 
@@ -616,6 +617,8 @@ async def diagnosis_handler(message: types.Message, state: FSMContext):
 
 @router.message(F.text == "➡️ NEXT_DIAG")
 async def diagnosis_next_page_handler(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "diagnosis_next_page_handler", "can_diagnosis"):
+        return
     data = await state.get_data()
     pages = data.get("diagnosis_pages") or []
     if not pages:
@@ -633,6 +636,8 @@ async def diagnosis_next_page_handler(message: types.Message, state: FSMContext)
 
 @router.message(F.text == "⬅️ PREV_DIAG")
 async def diagnosis_prev_page_handler(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "diagnosis_prev_page_handler", "can_diagnosis"):
+        return
     data = await state.get_data()
     pages = data.get("diagnosis_pages") or []
     if not pages:
@@ -670,7 +675,7 @@ def get_recent_logs(lines_count=30):
 
 @router.message(F.text == "🖥️ TERMINAL")
 async def terminal_handler(message: types.Message):
-    if not await check_authorization(message, "Terminal", "can_view_analytics"):
+    if not await check_authorization(message, "Terminal", "can_terminal"):
         return
     log_user_action(message.from_user, "Viewed Terminal")
 
@@ -735,7 +740,7 @@ async def terminal_handler(message: types.Message):
 
 @router.callback_query(F.data == "refresh_terminal")
 async def refresh_terminal_callback(callback: types.CallbackQuery):
-    if not await check_authorization_user(callback.from_user, callback.message, "Refresh Terminal", "can_view_analytics"):
+    if not await check_authorization_user(callback.from_user, callback.message, "Refresh Terminal", "can_terminal"):
          await callback.answer("⛔ Access Denied", show_alert=True)
          return
 
@@ -1009,7 +1014,7 @@ async def guide_prev_handler(message: types.Message, state: FSMContext):
 
 @router.message(F.text == "📊 ANALYTICS")
 async def analytics_menu_handler(message: types.Message, state: FSMContext):
-    if not await check_authorization(message, "Analytics Menu", "can_view_analytics"):
+    if not await check_authorization(message, "Analytics Menu", "can_analytics"):
         return
     """Show Analytics Menu"""
     await state.set_state(AnalyticsStates.viewing_analytics)
@@ -1023,7 +1028,7 @@ async def analytics_menu_handler(message: types.Message, state: FSMContext):
 
 @router.message(F.text == "📊 OVERVIEW")
 async def analytics_overview_handler(message: types.Message):
-    if not await check_authorization(message, "Analytics Overview", "can_view_analytics"):
+    if not await check_authorization(message, "Analytics Overview", "can_analytics"):
         return
     """Show comprehensive analytics overview"""
     
@@ -1414,7 +1419,7 @@ async def send_analytics_view(message: types.Message, category: str, page: int =
 
 @router.message(F.text == "🤝 Referral Overview")
 async def referral_overview_handler(message: types.Message):
-    if not await check_authorization(message, "Referral Overview", "can_view_analytics"):
+    if not await check_authorization(message, "Referral Overview", "can_analytics"):
         return
     try:
         _ref_col = db["bot1_referrals"]
@@ -1484,36 +1489,48 @@ async def referral_overview_handler(message: types.Message):
 
 @router.message(F.text == "📄 PDF Clicks")
 async def pdf_clicks_handler(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "pdf_clicks_handler", "can_analytics"):
+        return
     await state.update_data(analytics_category="pdf", analytics_page=0)
     await send_analytics_view(message, "pdf", 0)
 
 
 @router.message(F.text == "💸 Affiliate Clicks")
 async def affiliate_clicks_handler(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "affiliate_clicks_handler", "can_analytics"):
+        return
     await state.update_data(analytics_category="affiliate", analytics_page=0)
     await send_analytics_view(message, "affiliate", 0)
 
 
 @router.message(F.text == "📸 IG Start Clicks")
 async def ig_start_clicks_handler(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "ig_start_clicks_handler", "can_analytics"):
+        return
     await state.update_data(analytics_category="ig_start", analytics_page=0)
     await send_analytics_view(message, "ig_start", 0)
 
 
 @router.message(F.text == "▶️ YT Start Clicks")
 async def yt_start_clicks_handler(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "yt_start_clicks_handler", "can_analytics"):
+        return
     await state.update_data(analytics_category="yt_start", analytics_page=0)
     await send_analytics_view(message, "yt_start", 0)
 
 
 @router.message(F.text == "📸 IG CC Start Clicks")
 async def ig_cc_clicks_handler(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "ig_cc_clicks_handler", "can_analytics"):
+        return
     await state.update_data(analytics_category="ig_cc_start", analytics_page=0)
     await send_analytics_view(message, "ig_cc_start", 0)
 
 
 @router.message(F.text == "🔑 YT Code Start Clicks")
 async def yt_code_clicks_handler(message: types.Message, state: FSMContext):
+    if not await check_authorization(message, "yt_code_clicks_handler", "can_analytics"):
+        return
     await state.update_data(analytics_category="yt_code_start", analytics_page=0)
     await send_analytics_view(message, "yt_code_start", 0)
 
@@ -1521,6 +1538,8 @@ async def yt_code_clicks_handler(message: types.Message, state: FSMContext):
 @router.message(F.text.startswith("⬅️ ANA_PREV ("))
 async def analytics_prev_handler(message: types.Message, state: FSMContext):
     """Handle previous page in analytics"""
+    if not await check_authorization(message, "analytics_prev_handler", "can_analytics"):
+        return
     data = await state.get_data()
     category = data.get("analytics_category")
     current_page = data.get("analytics_page", 0)
@@ -1536,6 +1555,8 @@ async def analytics_prev_handler(message: types.Message, state: FSMContext):
 @router.message(F.text.startswith("➡️ ANA_NEXT ("))
 async def analytics_next_handler(message: types.Message, state: FSMContext):
     """Handle next page in analytics"""
+    if not await check_authorization(message, "analytics_next_handler", "can_analytics"):
+        return
     data = await state.get_data()
     category = data.get("analytics_category")
     current_page = data.get("analytics_page", 0)
@@ -1560,7 +1581,7 @@ async def back_to_analytics_handler(message: types.Message, state: FSMContext):
 @router.message(F.text == "🆔 MSA ID POOL")
 async def msa_id_pool_handler(message: types.Message):
     """Show live MSA code integrity and auto-ID pool usage from bot3_pdfs."""
-    if not await check_authorization(message, "MSA ID Pool", "can_view_analytics"):
+    if not await check_authorization(message, "MSA ID Pool", "can_analytics"):
         return
     try:
         msa_exists_query = {"msa_code": {"$exists": True, "$nin": [None, ""]}}
@@ -2173,8 +2194,10 @@ async def weekly_click_reset_scheduler():
     while True:
         try:
             now = now_local()
-            # Run on Monday (weekday=0)
-            if now.weekday() == 0 and now.hour == 0 and now.minute < 10:
+            # Once per ISO week, any time from Monday 00:05 on (catches up after downtime;
+            # never rotates twice, which would wipe last week's numbers).
+            _iso = now.isocalendar()
+            if (now.weekday() > 0 or now.hour > 0 or now.minute >= 5) and claim_once(f"click_rotation:{_iso[0]}-W{_iso[1]:02d}"):
                 # Rotate clicks_this_week → clicks_last_week for PDFs
                 try:
                     # Use aggregation pipeline update: set last week = this week, zero this week
@@ -2200,9 +2223,7 @@ async def weekly_click_reset_scheduler():
                     logger.warning(f"[HEATMAP] IG click reset failed: {_ig_e}")
 
                 logger.info("[HEATMAP] Weekly click rotation complete (clicks_this_week → clicks_last_week)")
-                await asyncio.sleep(3600)  # Sleep 1h after running so we don't re-fire same Monday
-            else:
-                await asyncio.sleep(600)   # Check every 10 minutes
+            await asyncio.sleep(600)   # Check every 10 minutes
 
         except asyncio.CancelledError:
             break
@@ -2221,15 +2242,16 @@ async def zero_click_content_scanner():
     while True:
         try:
             now = now_local()
-            # Run on Sunday (weekday=6) at 23:xx
-            if now.weekday() == 6 and now.hour == 23:
+            # Sunday 23:00+ once per ISO week (exactly-once across restarts)
+            _iso = now.isocalendar()
+            if now.weekday() == 6 and now.hour == 23 and claim_once(f"zero_click_scan:{_iso[0]}-W{_iso[1]:02d}"):
                 cutoff = now - timedelta(days=60)
                 stale_pdfs = list(col_pdfs.find(
                     {
-                        "clicks":        {"$lte": 0},
+                        "clicks":        {"$not": {"$gt": 0}},   # 0 or never clicked
                         "created_at":    {"$lte": cutoff},
                         "needs_review":  {"$ne": True},
-                        "active":        True,
+                        "is_scheduled":  {"$ne": True},       # only released content
                     },
                     {"_id": 1, "name": 1, "created_at": 1, "msa_code": 1}
                 ))
@@ -2243,7 +2265,7 @@ async def zero_click_content_scanner():
                     )
                     # Build admin message
                     lines = "\n".join(
-                        f"• <code>{p.get('msa_code','?')}</code> — {str(p.get('name',''))[:50]}"
+                        f"• <code>{_html.escape(str(p.get('msa_code','?')))}</code> — {_html.escape(str(p.get('name',''))[:50])}"
                         for p in stale_pdfs[:20]
                     )
                     try:
@@ -2263,9 +2285,7 @@ async def zero_click_content_scanner():
                 else:
                     logger.info("[ZERO_CLICK] No stale PDFs found this week")
 
-                await asyncio.sleep(3600)  # Sleep 1h after firing
-            else:
-                await asyncio.sleep(1800)  # Check every 30 minutes
+            await asyncio.sleep(1800)  # Check every 30 minutes
 
         except asyncio.CancelledError:
             break

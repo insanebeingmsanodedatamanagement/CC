@@ -8,6 +8,36 @@ import random
 
 router = APIRouter()
 
+# ── Live MSA NODE channel member count (exactly what Telegram shows on the channel) ──
+_CHANNEL_COUNT_TTL = 300  # seconds; one Telegram call per 5 min instead of one per page view
+_channel_count_cache = {"count": None, "at": 0.0}
+
+
+async def _get_channel_member_count():
+    """Real subscriber count of the vault channel via Telegram getChatMemberCount.
+    Uses BOT_1_TOKEN + CHANNEL_ID (the same values Bot 1 uses). Returns None if unavailable."""
+    now = time.time()
+    if _channel_count_cache["count"] is not None and now - _channel_count_cache["at"] < _CHANNEL_COUNT_TTL:
+        return _channel_count_cache["count"]
+    token = os.getenv("BOT_1_TOKEN")
+    channel_id = os.getenv("CHANNEL_ID")
+    if not token or not channel_id:
+        return _channel_count_cache["count"]
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+            async with session.get(
+                f"https://api.telegram.org/bot{token}/getChatMemberCount",
+                params={"chat_id": channel_id},
+            ) as resp:
+                data = await resp.json(content_type=None)
+        if data.get("ok") and isinstance(data.get("result"), int):
+            _channel_count_cache.update(count=data["result"], at=now)
+        else:
+            print(f"Channel count error: {data.get('description')}")
+    except Exception as e:
+        print(f"Channel count error: {e}")
+    return _channel_count_cache["count"]  # last good value if this call failed
+
 @router.head("/")
 @router.get("/ping")
 async def ping():
@@ -30,15 +60,20 @@ async def tg_redirect(request: Request, start: str = ""):
     db = getattr(request.app.state, 'db', None)
     DB_ONLINE = getattr(request.app.state, 'DB_ONLINE', False)
     
-    # Fetch Real Vault Member Count purely from live Database (NO CACHE)
-    try:
-        live_count = db.bot1_user_verification.count_documents({"vault_joined": True}) if DB_ONLINE else 0
-        if live_count > 0:
-            formatted_count = f"{live_count:,}"
-        else:
+    # Vault Member Count = live MSA NODE channel count from Telegram
+    # (falls back to the database count only if Telegram is unreachable)
+    channel_count = await _get_channel_member_count()
+    if channel_count is not None:
+        formatted_count = f"{channel_count:,}"
+    else:
+        try:
+            live_count = db.bot1_user_verification.count_documents({"vault_joined": True}) if DB_ONLINE else 0
+            if live_count > 0:
+                formatted_count = f"{live_count:,}"
+            else:
+                formatted_count = "92"
+        except:
             formatted_count = "92"
-    except:
-        formatted_count = "92"
 
     # Fetch Real Reviews Data (Count only)
     try:

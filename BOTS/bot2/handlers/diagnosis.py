@@ -137,7 +137,8 @@ async def bot1_diagnosis(message: types.Message):
     try:
         # Exclude retired MSA IDs so health check reflects real active users
         total_users = col_msa_ids.count_documents({"retired": {"$ne": True}})
-        pending_vers = col_user_verification.count_documents({"verification_pending": True})
+        # "Pending" = started Bot 1 but never joined the vault (no bot writes a verification_pending flag)
+        pending_vers = col_user_verification.count_documents({"vault_joined": {"$ne": True}, "ever_verified": {"$ne": True}})
         banned_users = col_banned_users.count_documents({})
         _ = col_suspended_features.count_documents({})
         

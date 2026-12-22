@@ -19,10 +19,10 @@ async def _get_referral_reward_text(referrer_id: int):
         # 1. Fetch user profile
         user_doc = col_user_verification.find_one(
             {"user_id": referrer_id}, 
-            {"received_referral_rewards": 1, "grace_item_code": 1}
+            {"received_referral_rewards": 1, "entry_item_code": 1}
         )
         received_ids = (user_doc or {}).get("received_referral_rewards", [])
-        raw_code = (user_doc or {}).get("grace_item_code", "")
+        raw_code = (user_doc or {}).get("entry_item_code", "")
         
         # Extract numeric index from their original hook (e.g. "PF7" -> 7, "CC4" -> 4)
         m = re.search(r"(\d+)", str(raw_code))
@@ -81,21 +81,22 @@ _REFERRAL_TIERS = [
 async def _check_and_fire_referral_tier(referrer_id: int, referrer_name: str, confirmed_count: int) -> None:
     """DB-dedup tier milestone checker. Fires unlock message when a tier is crossed for the first time."""
     try:
-        user_doc = col_user_verification.find_one({"user_id": referrer_id}, {"referral_tier_fired": 1})
-        fired = (user_doc or {}).get("referral_tier_fired", [])
         for tier in _REFERRAL_TIERS:
-            if confirmed_count >= tier["count"] and tier["tier"] not in fired:
-                col_user_verification.update_one(
-                    {"user_id": referrer_id},
-                    {"$addToSet": {"referral_tier_fired": tier["tier"]},
-                     "$set": {"referral_tier": tier["tier"], "referral_tier_badge": tier["badge"]}}
-                )
+            if confirmed_count < tier["count"]:
+                continue
+            # Atomic once-only claim — concurrent confirmations can't both announce a tier
+            claimed = col_user_verification.update_one(
+                {"user_id": referrer_id, "referral_tier_fired": {"$ne": tier["tier"]}},
+                {"$addToSet": {"referral_tier_fired": tier["tier"]},
+                 "$set": {"referral_tier": tier["tier"], "referral_tier_badge": tier["badge"]}}
+            ).modified_count == 1
+            if claimed:
                 kb = InlineKeyboardMarkup(inline_keyboard=[
                     [InlineKeyboardButton(text="🏆 VIEW MY REFERRAL HUB", callback_data="ref_page_1")],
                 ])
                 await bot.send_message(
                     referrer_id,
-                    f"🚀 *{referrer_name}, you just unlocked a milestone!*\n\n"
+                    f"🚀 *{_escape_md(referrer_name)}, you just unlocked a milestone!*\n\n"
                     f"*{tier['badge']}* is yours — you've hit *{tier['count']} confirmed referral{'s' if tier['count'] != 1 else ''}.*\n\n"
                     f"*What's been unlocked for you:*\n▸ {tier['unlock']}\n\n"
                     f"━━━━━━━━━━━━━━━━━━━━━━━\n\n"
@@ -204,9 +205,9 @@ async def deliver_referral_reward(referrer_id: int, referred_name: str, referred
                 f"⚡ *{_escape_md(referrer_name)}, your referral just unlocked!*\n\n"
                 f"*{_escape_md(referred_name)}* joined the MSA Vault through your link.\n"
                 f"You've now referred *{confirmed_count} person{'s' if confirmed_count != 1 else ''}* total.\n\n"
-                f"🛍️ *+{ref_pts} MSA Credits* added to your balance\\!\n"
+                f"🛍️ *+{ref_pts} MSA Credits* added to your balance!\n"
                 f"💳 New balance: `{ref_balance} MSA Credits`\n\n"
-                f"_Tap 🛍️ REWARD STORE in the menu to see your balance and the Vault Shop\\._",
+                f"_Tap 🛍️ REWARD STORE in the menu to see your balance and the Vault Shop._",
                 effect_id=EFFECT_FIRE,
                 parse_mode=ParseMode.MARKDOWN
             )
@@ -284,14 +285,15 @@ async def confirm_referral(referred_id: int, referred_name: str) -> None:
 
         # No cooldown — activate 48h hold
         payout_due = now_local() + timedelta(hours=REFERRAL_HOLD_HOURS)
-        col_referrals.update_one(
-            {"_id": ref_doc["_id"]},
+        if col_referrals.update_one(
+            {"_id": ref_doc["_id"], "status": "pending"},
             {"$set": {
                 "status":        "holding",
                 "confirmed_at":  now_local(),
                 "payout_due_at": payout_due,
             }}
-        )
+        ).modified_count == 0:
+            return  # Concurrent join event already activated this hold
         logger.info(f"[REFERRAL] Holding 48h: {referred_id} -> referrer {referrer_id} | due {payout_due}")
         try:
             referrer_doc  = col_user_verification.find_one({"user_id": referrer_id}, {"first_name": 1})
@@ -419,7 +421,8 @@ def _build_referral_hub_text(user_id: int, name: str, referral_link: str, page: 
     PAGE_SIZE_PENDING = 5
     
     confirmed_total = col_referrals.count_documents({"referrer_id": user_id, "status": "confirmed"})
-    pending_total   = col_referrals.count_documents({"referrer_id": user_id, "status": "pending"})
+    # "holding" = joined, inside the 48h payout hold — still pending from the user's view
+    pending_total   = col_referrals.count_documents({"referrer_id": user_id, "status": {"$in": ["pending", "holding"]}})
     
     # Calculate pages based on confirmed (or pending if more)
     import math
@@ -436,8 +439,8 @@ def _build_referral_hub_text(user_id: int, name: str, referral_link: str, page: 
     ).sort("confirmed_at", -1).skip((page - 1) * PAGE_SIZE_CONFIRMED).limit(PAGE_SIZE_CONFIRMED))
     
     pending_docs = list(col_referrals.find(
-        {"referrer_id": user_id, "status": "pending"},
-        {"referred_id": 1, "started_at": 1}
+        {"referrer_id": user_id, "status": {"$in": ["pending", "holding"]}},
+        {"referred_id": 1, "started_at": 1, "status": 1}
     ).sort("started_at", -1).skip((page - 1) * PAGE_SIZE_PENDING).limit(PAGE_SIZE_PENDING))
 
     # Build confirmed list with names
@@ -476,7 +479,8 @@ def _build_referral_hub_text(user_id: int, name: str, referral_link: str, page: 
 
         ts = doc.get("started_at")
         ts_str = ts.strftime("%b %d") if hasattr(ts, 'strftime') else ""
-        pending_lines.append(f"   ⏳ *{_escape_md(display_name)}* — {ts_str} (pending)")
+        _label = "48h hold" if doc.get("status") == "holding" else "pending"
+        pending_lines.append(f"   ⏳ *{_escape_md(display_name)}* — {ts_str} ({_label})")
 
     confirmed_section = "\n".join(confirmed_lines) if confirmed_lines else "   _No confirmed referrals yet._"
     pending_section   = "\n".join(pending_lines)   if pending_lines   else "   _No pending referrals._"

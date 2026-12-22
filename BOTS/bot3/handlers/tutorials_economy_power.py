@@ -20,7 +20,8 @@ import psutil
 import re
 import traceback
 
-from bot3.config import DAILY_REPORT_ENABLED, DAILY_REPORT_TIME_1, DAILY_REPORT_TIME_2, HEALTH_CHECK_INTERVAL, MASTER_ADMIN_ID, OWNER_ID, STATE_BACKUP_ENABLED, STATE_BACKUP_INTERVAL_MINUTES, bot, logger, now_local
+from bot3.config import DAILY_REPORT_ENABLED, DAILY_REPORT_TIME_1, DAILY_REPORT_TIME_2, HEALTH_CHECK_INTERVAL, MASTER_ADMIN_ID, OWNER_ID, STATE_BACKUP_ENABLED, STATE_BACKUP_INTERVAL_MINUTES, _html_escape, bot, logger, now_local
+from bot3.services.once import claim_once
 from bot3.database import col_admins, col_banned_users, col_ig_content, col_pdfs, col_rewards, col_settings, col_store_items, db
 from bot3.handlers.content_pdfs import back_to_add_handler
 from bot3.services.core_services import PDFActionStates, PDFStates, TutorialPKStates, _get_tutorial_confirm_kb, check_authorization, get_analytics_menu, get_cancel_keyboard, get_main_menu, get_pdf_menu, get_tutorial_pk_menu, health_monitor, state_persistence
@@ -212,7 +213,9 @@ async def daily_report_task():
             logger.info(f"📊 Next daily report in {h_w}h {m_w}m")
             await asyncio.sleep(max(wait_secs, 1))
 
-            await generate_daily_report()
+            # Exactly one report per slot, even with two instances alive during a redeploy
+            if claim_once(f"daily_report:{next_fire:%Y-%m-%d_%H%M}"):
+                await generate_daily_report()
 
         except asyncio.CancelledError:
             break
@@ -589,6 +592,9 @@ _PDF_EXCLUDED_BUTTONS = {
 )
 async def smart_pdf_selection_handler(message: types.Message, state: FSMContext):
     """Catches text that might be a PDF Index or Name — only runs outside FSM states"""
+    # Opens EDIT / DELETE actions → same permission as the PDF manager (read-only roles excluded)
+    if not await check_authorization(message, "PDF Quick Select", "can_add"):
+        return
     query = message.text
     pdf = None
     
@@ -620,8 +626,8 @@ async def smart_pdf_selection_handler(message: types.Message, state: FSMContext)
     await message.answer(
         f"📄 <b>SELECTED PDF</b>\n"
         f"🆔 Index: `{pdf['index']}`\n"
-        f"📛 Name: {pdf['name']}\n"
-        f"🔗 Link: {pdf['link']}\n\n"
+        f"📛 Name: {_html_escape(pdf['name'])}\n"
+        f"🔗 Link: {_html_escape(pdf['link'])}\n\n"
         "⬇️ <b>Select Action:</b>",
         reply_markup=kb,
         parse_mode="HTML"
@@ -1585,14 +1591,16 @@ async def content_drop_scheduler():
                 {"_id": 1, "name": 1, "msa_code": 1, "index": 1}
             ))
             for pdf in due_pdfs:
-                col_pdfs.update_one(
-                    {"_id": pdf["_id"]},
+                # Conditional flip: only the instance that actually releases it sends the alert
+                if col_pdfs.update_one(
+                    {"_id": pdf["_id"], "is_scheduled": True},
                     {"$set": {"active": True, "is_scheduled": False, "released_at": now}}
-                )
+                ).modified_count == 0:
+                    continue
                 code = pdf.get("msa_code") or f"PDF#{pdf.get('index')}"
                 alert_text = (
                     f"🚀 <b>SCHEDULED CONTENT DROP LIVE!</b>\n\n"
-                    f"📄 PDF <b>{_html.escape(pdf.get('name', 'PDF'))}</b> (<code>{code}</code>) is now live!\n"
+                    f"📄 PDF <b>{_html.escape(pdf.get('name', 'PDF'))}</b> (<code>{_html.escape(str(code))}</code>) is now live!\n"
                     f"Users can now access it via Search Code."
                 )
                 if MASTER_ADMIN_ID:
@@ -1605,10 +1613,11 @@ async def content_drop_scheduler():
                 {"_id": 1, "name": 1, "cc_number": 1}
             ))
             for ig in due_ig:
-                col_ig_content.update_one(
-                    {"_id": ig["_id"]},
+                if col_ig_content.update_one(
+                    {"_id": ig["_id"], "is_scheduled": True},
                     {"$set": {"active": True, "is_scheduled": False, "released_at": now}}
-                )
+                ).modified_count == 0:
+                    continue
                 alert_text = (
                     f"🚀 <b>SCHEDULED IG DROP LIVE!</b>\n\n"
                     f"📸 IG Item <b>{_html.escape(ig.get('name', 'IG'))}</b> (CC{ig.get('cc_number')}) is now live!"
@@ -1639,10 +1648,11 @@ async def store_item_cleanup_scheduler():
                 {"_id": 1, "item_id": 1, "name": 1, "expires_at": 1}
             ))
             for item in expired_items:
-                col_store_items.update_one(
-                    {"_id": item["_id"]},
+                if col_store_items.update_one(
+                    {"_id": item["_id"], "active": {"$ne": False}},
                     {"$set": {"active": False, "deactivated_reason": "EXPIRED"}}
-                )
+                ).modified_count == 0:
+                    continue
                 alert_msg = (
                     f"⏳ <b>STORE ITEM EXPIRED</b>\n\n"
                     f"🛒 Item <b>{_html.escape(item.get('name', 'Item'))}</b> (ID: <code>{item.get('item_id')}</code>) "
